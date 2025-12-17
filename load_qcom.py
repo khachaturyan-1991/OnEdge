@@ -7,6 +7,17 @@ import cv2
 from typing import List
 
 
+class DefaultProcessing:
+
+    @staticmethod
+    def preprocess(x):
+        return x
+
+    @staticmethod
+    def postprocess(x):
+        return x
+
+
 class LoadQCOM(QNNContext):
 
     def __init__(self, name: str, model_path: str, processing):
@@ -17,7 +28,16 @@ class LoadQCOM(QNNContext):
             ProfilingLevel.OFF
         )
         super().__init__(name, model_path)
-        self.preprocess = processing()
+        self.set_preprocess(processing)
+
+    def set_preprocess(self, processing):
+        if processing is None:
+            self.preprocess = DefaultProcessing()
+        else:
+            self.preprocess = processing()
+
+    def default_processing(self, x):
+        return x
 
     def Inference(self, inpt: np.ndarray):
         PerfProfile.SetPerfProfileGlobal(PerfProfile.BURST)
