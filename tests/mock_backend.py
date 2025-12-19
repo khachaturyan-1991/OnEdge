@@ -1,7 +1,7 @@
 from typing import Any
 
-from loader.LoadCore import LoadCore
-from processing.ProcessingCore import ProcessingCore, EmptyProcessing
+from loader.load_core import LoadCore
+from processing.processin_core import ProcessingCore, EmptyProcessing
 
 
 class DummyBackend(LoadCore):

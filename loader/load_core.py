@@ -6,8 +6,7 @@ from abc import ABC, abstractmethod
 from enum import Enum, auto
 import json
 
-
-from processing.ProcessingCore import ProcessingCore, EmptyProcessing
+from processing.processing_core import ProcessingCore, EmptyProcessing
 
 
 class ModelState(Enum):
