@@ -4,6 +4,8 @@ import torch
 from torchvision.ops import nms
 from typing import List
 
+from processing.processing_core import ProcessingCore
+
 
 class_map = {
     0: "person",
@@ -89,37 +91,24 @@ class_map = {
 }
 
 
-class YoloProcessing:
+class YoloV8(ProcessingCore):
+
     def __init__(self, image_size: int = 640, score_th: float = 0.85, iou_th: float = 0.7):
+        super().__init__()
         self.image_size = image_size
         self.score_th = score_th
         self.iou_th = iou_th
 
-    # -------------------------
-    # LOAD IMAGE
-    # -------------------------
-    def load(self, path: str) -> np.ndarray:
-        img = cv2.imread(path)
-        if img is None:
-            raise FileNotFoundError(path)
-        return img
-
-    # -------------------------
-    # PREPROCESS (BGR → NHWC)
-    # -------------------------
-    def preprocess(self, img_bgr: np.ndarray) -> np.ndarray:
-        img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    def preprocess(self, x: np.ndarray) -> np.ndarray:
+        img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
         img = cv2.resize(img, (self.image_size, self.image_size))
         img = img.astype(np.float32) / 255.0
         return np.expand_dims(img, axis=0)   # NHWC
 
-    # -------------------------
-    # POSTPROCESS (NMS)
-    # -------------------------
-    def postprocess(self, outpt: List):
-        boxes = outpt[2].reshape(-1, 4)
-        scores = outpt[0].reshape(-1)
-        classes = outpt[1].reshape(-1)
+    def postprocess(self, x: List):
+        boxes = x[2].reshape(-1, 4)
+        scores = x[0].reshape(-1)
+        classes = x[1].reshape(-1)
         # Filter by score
         mask = scores >= self.score_th
         boxes = boxes[mask]
@@ -136,9 +125,6 @@ class YoloProcessing:
 
         return boxes[keep], scores[keep], classes[keep]
 
-    # -------------------------
-    # DRAW BOXES
-    # -------------------------
     def draw(self, img, boxes, scores, classes, color=(0,255,0), save_to: str = "torm.png"):
         h, w = img.shape[:2]
         sx = w / self.image_size
