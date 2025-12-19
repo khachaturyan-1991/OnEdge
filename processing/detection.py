@@ -7,7 +7,7 @@ from typing import List
 from processing.processing_core import ProcessingCore
 
 
-class_map = {
+yolo_class_map = {
     0: "person",
     1: "bicycle",
     2: "car",
@@ -93,7 +93,7 @@ class_map = {
 
 class YoloV8(ProcessingCore):
 
-    def __init__(self, image_size: int = 640, score_th: float = 0.85, iou_th: float = 0.7):
+    def __init__(self, image_size: int = 640, score_th: float = 0.65, iou_th: float = 0.7):
         super().__init__()
         self.image_size = image_size
         self.score_th = score_th
@@ -135,9 +135,9 @@ class YoloV8(ProcessingCore):
             y1 = int(y1 * sy)
             x2 = int(x2 * sx)
             y2 = int(y2 * sy)
-
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            cv2.putText(img, f"{int(cl)} {sc:.2f}",
+            cl = yolo_class_map[int(cl)]
+            cv2.putText(img, f"{cl} {sc:.2f}",
                         (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, color, 2)
         cv2.imwrite(save_to, img)
