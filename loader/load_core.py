@@ -29,7 +29,7 @@ class LoadCore(ABC):
         processing: Optional[ProcessingCore] = None,
     ) -> None:
         self.config: dict[str, Any] = self._load_config(config_path)
-        self.processing: ProcessingCore = processing or EmptyProcessing()
+        self.processing: ProcessingCore = processing(self.config) or EmptyProcessing()
         self._state: ModelState = ModelState.CREATED
 
     @final

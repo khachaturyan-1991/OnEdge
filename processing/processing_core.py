@@ -5,6 +5,9 @@ from typing import Any, Final, Optional
 class ProcessingCore(ABC):
     """Defines preprocessing and postprocessing stages."""
 
+    def __init__(self, config: dict | None = None):
+        self.config = config
+
     @abstractmethod
     def preprocess(self, x: Any) -> Any:
         pass
