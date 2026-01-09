@@ -6,6 +6,8 @@ from pathlib import Path
 _LOADER_IMPORTS = {
     "onnx": ("loader.onnx", "LoadONNX"),
     "bin": ("loader.qualcomm", "LoadQCOM"),
+    "dlc": ("loader.qualcomm", "LoadQCOM"),
+    "so": ("loader.qualcomm", "LoadQCOM"),
 }
 
 
