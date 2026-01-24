@@ -37,7 +37,7 @@ class LoadONNX(LoadCore):
         else:
             for name, value in zip(input_names, x):
                 inpt_dict[name] = value
-        return self.model.run(None, inpt_dict) 
+        return self.model.run(None, inpt_dict)
 
     def _release_resources(self) -> None:
         pass
