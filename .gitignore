@@ -1,0 +1,10 @@
+data/
+*.png
+*.jpg
+
+__pycache__/
+*.pyc
+
+configs/
+
+torm.py
