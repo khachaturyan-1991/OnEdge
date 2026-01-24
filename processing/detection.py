@@ -289,6 +289,7 @@ class YoloV7_ONNX(ProcessingCore):
         """
         out: (1, 3, H, W, 85)
         """
+
         out = torch.from_numpy(out)
         out = out[0]  # (3, H, W, 85)
         A, H, W, _ = out.shape
@@ -348,7 +349,9 @@ class YoloV7_ONNX(ProcessingCore):
         all_scores = []
         all_classes = []
 
+        # outputs = self.split_yolov7_flat(outputs[0])
         for out, stride in zip(outputs, [8, 16, 32]):
+            # out = self.reshape_head(out, stride)
             b, s, c = self._decode_head(out, stride)
             all_boxes.append(b)
             all_scores.append(s)
@@ -386,8 +389,64 @@ class YoloV7_ONNX(ProcessingCore):
                         0.6, color, 2)
         cv2.imwrite(save_to, img)
 
+    @staticmethod
+    def split_yolov7_heads(flat_output):
+        """
+        flat_output: np.ndarray with shape (2142000,)
+        returns: list of 3 tensors with shapes
+                [(1, 3, 80, 80, 85),
+                (1, 3, 40, 40, 85),
+                (1, 3, 20, 20, 85)]
+        """
+        assert flat_output.ndim == 1
+        assert flat_output.size == 2142000
 
-        
+        shapes = [
+            (1, 3, 80, 80, 85),
+            (1, 3, 40, 40, 85),
+            (1, 3, 20, 20, 85),
+        ]
+
+        outputs = []
+        offset = 0
+
+        for shape in shapes:
+            size = np.prod(shape)
+            head = flat_output[offset:offset + size]
+            outputs.append(head.reshape(shape))
+            offset += size
+
+        return outputs
+
+    @staticmethod
+    def reshape_head(flat, stride, num_classes=80):
+        A = 3
+        H = W = 640 // stride
+        C = num_classes
+        expected = A * H * W * (5 + C)
+
+        return flat.reshape(1, 85, 3, H, W).transpose(0, 2, 3, 4, 1)
+
+    @staticmethod
+    def split_yolov7_flat(output):
+        assert output.ndim == 1
+        assert output.size == 2142000
+
+        sizes = [
+            3 * 80 * 80 * 85,
+            3 * 40 * 40 * 85,
+            3 * 20 * 20 * 85,
+        ]
+
+        outputs = []
+        offset = 0
+        for size in sizes:
+            outputs.append(output[offset:offset + size])
+            offset += size
+
+        return outputs
+
+
 class YoloV8(ProcessingCore):
 
     def __init__(self, config: dict | None = None):
@@ -420,7 +479,11 @@ class YoloV8(ProcessingCore):
 
         keep = nms(t_boxes, t_scores, self.iou_th)
 
-        return boxes[keep], scores[keep], classes[keep]
+        boxes_k   = np.asarray(boxes[keep]).reshape(-1, 4)
+        scores_k  = np.asarray(scores[keep]).reshape(-1)
+        classes_k = np.asarray(classes[keep]).reshape(-1)
+
+        return boxes_k, scores_k, classes_k
 
     def draw(self, img, boxes, scores, classes, color=(0,255,0), save_to: str = "torm.png"):
         h, w = img.shape[:2]
@@ -437,4 +500,5 @@ class YoloV8(ProcessingCore):
             cv2.putText(img, f"{cl} {sc:.2f}",
                         (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, color, 2)
+        img = cv2.resize(img, (180, 180))
         cv2.imwrite(save_to, img)
