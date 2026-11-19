@@ -8,6 +8,7 @@ _LOADER_IMPORTS = {
     "bin": ("loader.qualcomm", "LoadQCOM"),
     "dlc": ("loader.qualcomm", "LoadQCOM"),
     "so": ("loader.qualcomm", "LoadQCOM"),
+    "hef": ("loader.hailo", "LoadHailo")
 }
 
 
