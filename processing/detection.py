@@ -4,7 +4,7 @@ import torch
 from torchvision.ops import nms
 from typing import List
 
-from processing.processing_core import ProcessingCore
+from processing.processing_core import EmptyProcessing, ProcessingCore
 
 
 yolo_class_map = {
@@ -502,3 +502,41 @@ class YoloV8(ProcessingCore):
                         0.6, color, 2)
         img = cv2.resize(img, (180, 180))
         cv2.imwrite(save_to, img)
+
+
+class YoloV8Pose(EmptyProcessing):
+    """Decode the single-class YOLOv8 pose export with two XY keypoints."""
+
+    OUTPUT_SHAPE = (1, 9, 8400)
+
+    def __init__(self, config: dict):
+        super().__init__(config)
+        processing = config["processing"]
+        self.score_th = processing["score_threshold"]
+        self.iou_th = processing["iou_threshold"]
+
+    def postprocess(
+        self, outputs: List[np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return XYXY boxes, scores, class IDs and keypoints in input pixels."""
+        if len(outputs) != 1:
+            raise ValueError("YOLOv8 pose requires one output tensor")
+        output = np.asarray(outputs[0], dtype=np.float32)
+        _, channels, anchors = self.OUTPUT_SHAPE
+        if output.shape not in (self.OUTPUT_SHAPE, (channels * anchors,)):
+            raise ValueError(f"Unexpected YOLOv8 pose output shape: {output.shape}")
+
+        predictions = output.reshape(channels, anchors).T
+        selected = predictions[predictions[:, 4] >= self.score_th]
+        center = selected[:, :2]
+        half_size = selected[:, 2:4] * 0.5
+        boxes = np.column_stack((center - half_size, center + half_size))
+        scores = selected[:, 4].copy()
+        keypoints = selected[:, 5:].reshape(-1, 2, 2)
+
+        if scores.size:
+            keep = nms(torch.from_numpy(boxes), torch.from_numpy(scores), self.iou_th).numpy()
+            boxes, scores, keypoints = boxes[keep], scores[keep], keypoints[keep]
+
+        classes = np.zeros(scores.size, dtype=np.int64)
+        return boxes, scores, classes, keypoints
