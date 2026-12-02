@@ -8,3 +8,6 @@ __pycache__/
 configs/
 
 torm.py
+
+.agents/
+skills-lock.json
