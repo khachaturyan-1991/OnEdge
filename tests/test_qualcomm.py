@@ -20,7 +20,7 @@ except ModuleNotFoundError:
 
     sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
 
-from loader.qualcomm import QNN_HOST_ARCH, LoadQCOM  # noqa: E402
+from loader.backends.qualcomm import QNN_HOST_ARCH, LoadQCOM  # noqa: E402
 
 
 def _make_fake_qai_appbuilder(context_factory: Any) -> tuple[types.ModuleType, MagicMock]:

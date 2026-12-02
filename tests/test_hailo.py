@@ -39,7 +39,7 @@ except ModuleNotFoundError:
     sys.modules["hailo_platform"] = fake_hailo
 
 from hailo_platform import FormatType  # noqa: E402
-from loader.hailo import (  # noqa: E402
+from loader.backends.hailo import (  # noqa: E402
     DTYPE_TO_FORMAT_TYPE,
     FORMAT_TYPE_TO_DTYPE,
     STR_TO_FORMAT_TYPE,
@@ -184,7 +184,7 @@ class TestLoadHailoDtypes(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"output0": out_stream}, input_name="images")
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
 
@@ -228,7 +228,7 @@ class TestLoadHailoDtypes(unittest.TestCase):
             {"input_dtype": "FLOAT32", "output_dtype": "float32"}
         )
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
 
@@ -261,7 +261,7 @@ class TestLoadHailoDtypes(unittest.TestCase):
         )
         cfg_path = self._write_config({"output_dtype": {"scores": "Float32"}})
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
 
@@ -287,7 +287,7 @@ class TestLoadHailoDtypes(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"auto_out": out_auto, "u8_out": out_u8})
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
 
@@ -321,7 +321,7 @@ class TestLoadHailoDtypes(unittest.TestCase):
                 harness = _FakeHarness(in_stream, {"out0": out_stream})
                 cfg_path = self._write_config(bad_cfg)
 
-                with patch("loader.hailo.VDevice", harness.vdevice_cls):
+                with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
                     loader = LoadHailo(cfg_path)
                     with self.assertRaises(ValueError) as ctx:
                         loader.load()
@@ -366,7 +366,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"out0": out_stream})
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             self.assertEqual(loader._timeout_ms, 1000)
             loader.load()
@@ -382,7 +382,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"out0": out_stream})
         cfg_path = self._write_config({"timeout_ms": 5000})
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             self.assertEqual(loader._timeout_ms, 5000)
             loader.load()
@@ -405,7 +405,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"out0": out_stream})
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
             loader.close()
@@ -424,7 +424,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         )
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             with self.assertRaisesRegex(RuntimeError, "bindings failed"):
                 loader.load()
@@ -446,7 +446,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         )
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             with self.assertRaisesRegex(RuntimeError, "create_infer_model failed"):
                 loader.load()
@@ -465,7 +465,7 @@ class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
         harness = _FakeHarness(in_stream, {"out0": out_stream})
         cfg_path = self._write_config()
 
-        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+        with patch("loader.backends.hailo.VDevice", harness.vdevice_cls):
             loader = LoadHailo(cfg_path)
             loader.load()
             loader.close()

@@ -1,0 +1,23 @@
+name: mobilenetv2_imagenet
+task: classification
+warmup_runs: 5
+num_runs: 100
+telemetry_source: auto
+output_dir: results
+
+dataset:
+  name: synthetic
+  num_samples: 100
+  shape: [224, 224, 3]
+
+targets:
+  - name: onnx_fp32
+    config_path: configs/mobilenetv2_onnx.json
+    processing: mobilenetv2
+    reference: true
+  - name: hailo8l
+    config_path: configs/mobilenetv2_hailo.json
+    processing: mobilenetv2
+  - name: qcom_htp
+    config_path: configs/mobilenetv2_qcom.json
+    processing: mobilenetv2

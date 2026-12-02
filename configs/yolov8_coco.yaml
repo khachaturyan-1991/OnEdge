@@ -1,0 +1,23 @@
+name: yolov8_coco
+task: detection
+warmup_runs: 5
+num_runs: 50
+telemetry_source: auto
+output_dir: results
+
+dataset:
+  name: synthetic
+  num_samples: 50
+  shape: [640, 640, 3]
+
+targets:
+  - name: onnx_fp32
+    config_path: configs/yolov8_onnx.json
+    processing: yolov8
+    reference: true
+  - name: hailo8l
+    config_path: configs/yolov8_hailo.json
+    processing: yolov8
+  - name: qcom_htp
+    config_path: configs/yolov8_qcom.json
+    processing: yolov8

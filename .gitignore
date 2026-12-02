@@ -5,9 +5,11 @@ data/
 __pycache__/
 *.pyc
 
-configs/
+configs/*.json
 
 torm.py
+
+results/
 
 .agents/
 skills-lock.json

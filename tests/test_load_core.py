@@ -18,7 +18,7 @@ except ModuleNotFoundError:
     sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
 
 from loader.load_core import InferenceResult, LoadCore, ModelState  # noqa: E402
-from loader.qualcomm import LoadQCOM  # noqa: E402
+from loader.backends.qualcomm import LoadQCOM  # noqa: E402
 from processing.processing_core import ProcessingCore  # noqa: E402
 
 
@@ -280,7 +280,7 @@ class TestLoadCoreAdaptation(unittest.TestCase):
 
         if "onnxruntime" not in sys.modules:
             sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
-        from loader.onnx import LoadONNX
+        from loader.backends.onnx import LoadONNX
 
         self.assertEqual(LoadONNX.default_input_layout, "NCHW")
         self.assertTrue(LoadONNX.expects_batch_dim)

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onedge"
+version = "0.1.0"
+description = "Cross-vendor edge AI model loader and benchmarking suite"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "typing-extensions>=4.8",
+]
+
+[project.optional-dependencies]
+onnx = ["onnxruntime>=1.17"]
+benchmark = ["pyyaml>=6.0"]
+vision = ["opencv-python>=4.8", "torch>=2.1", "torchvision>=0.16"]
+
+[project.scripts]
+onedge = "main:main"
+
+[tool.setuptools.packages.find]
+include = ["loader*", "processing*", "telemetry*", "benchmark*"]
