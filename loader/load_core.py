@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum, auto
 import json
+import time
 from typing import Any, Optional
 
 import numpy as np
-from typing_extensions import final
+from typing_extensions import Self, final
 
 from processing.processing_core import EmptyProcessing, ProcessingCore
 
@@ -52,6 +54,13 @@ class ModelState(Enum):
     CREATED = auto()
     LOADED = auto()
     CLOSED = auto()
+
+
+@dataclass(frozen=True)
+class InferenceResult:
+    output: Any
+    raw_outputs: Any
+    timings: dict[str, float]
 
 
 class LoadCore(ABC):
@@ -214,6 +223,38 @@ class LoadCore(ABC):
         self._output_permutation = None
         self._state = ModelState.CLOSED
 
+    def _execute_pipeline(self, x: Any) -> InferenceResult:
+        t0 = time.perf_counter()
+        x = self.processing.preprocess(x)
+        x = self._adapt_input(x)
+        t1 = time.perf_counter()
+        raw_outputs = self._infer(x)
+        t2 = time.perf_counter()
+        raw_outputs = self._adapt_outputs(raw_outputs)
+        output = self.processing.postprocess(raw_outputs)
+        t3 = time.perf_counter()
+
+        timings = {
+            "preprocess_ms": (t1 - t0) * 1000.0,
+            "infer_ms": (t2 - t1) * 1000.0,
+            "postprocess_ms": (t3 - t2) * 1000.0,
+            "total_ms": (t3 - t0) * 1000.0,
+        }
+        return InferenceResult(
+            output=output,
+            raw_outputs=raw_outputs,
+            timings=timings,
+        )
+
+    @final
+    def run_with_details(self, x: Any) -> InferenceResult:
+        if self._state is not ModelState.LOADED:
+            raise RuntimeError(
+                f"run_with_details() not allowed in state {self._state.name}"
+            )
+
+        return self._execute_pipeline(x)
+
     @final
     def run(self, x: Any) -> Any:
         if self._state is not ModelState.LOADED:
@@ -221,12 +262,20 @@ class LoadCore(ABC):
                 f"run() not allowed in state {self._state.name}"
             )
 
-        x = self.processing.preprocess(x)
-        x = self._adapt_input(x)
-        x = self._infer(x)
-        x = self._adapt_outputs(x)
-        x = self.processing.postprocess(x)
-        return x
+        return self._execute_pipeline(x).output
+
+    @final
+    def __enter__(self) -> Self:
+        if self._state is ModelState.CREATED:
+            self.load()
+        elif self._state is ModelState.CLOSED:
+            raise RuntimeError("Cannot enter context manager in state CLOSED")
+        return self
+
+    @final
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._state is ModelState.LOADED:
+            self.close()
 
     # ----- backend hooks -----
 

@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 
     sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
 
-from loader.load_core import LoadCore  # noqa: E402
+from loader.load_core import InferenceResult, LoadCore, ModelState  # noqa: E402
 from loader.qualcomm import LoadQCOM  # noqa: E402
 from processing.processing_core import ProcessingCore  # noqa: E402
 
@@ -41,6 +41,7 @@ class _MockBackend(LoadCore):
         )
         self._infer_fn = infer_fn
         self.last_infer_input: Any = None
+        self.release_calls = 0
 
     def _load_model(self) -> None:
         pass
@@ -56,7 +57,7 @@ class _MockBackend(LoadCore):
         return x
 
     def _release_resources(self) -> None:
-        pass
+        self.release_calls += 1
 
 
 class _NHWCNoBatchBackend(_MockBackend):
@@ -283,6 +284,142 @@ class TestLoadCoreAdaptation(unittest.TestCase):
 
         self.assertEqual(LoadONNX.default_input_layout, "NCHW")
         self.assertTrue(LoadONNX.expects_batch_dim)
+
+
+class _ScaleAndSumProcessing(ProcessingCore):
+    def preprocess(self, x: Any) -> Any:
+        return x * 2
+
+    def postprocess(self, x: Any) -> Any:
+        return [arr + 10 for arr in x]
+
+
+class TestLoadCoreContextAndBenchmark(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _write_config(self, cfg: dict[str, Any] | None = None) -> str:
+        path = self.tmp_path / "config.json"
+        path.write_text(json.dumps(cfg or {}), encoding="utf-8")
+        return str(path)
+
+    def test_context_manager_normal_lifecycle(self) -> None:
+        cfg_path = self._write_config()
+        backend = _MockBackend(cfg_path)
+        self.assertEqual(backend._state, ModelState.CREATED)
+
+        with backend as active:
+            self.assertIs(active, backend)
+            self.assertEqual(backend._state, ModelState.LOADED)
+            self.assertEqual(backend.release_calls, 0)
+
+        self.assertEqual(backend._state, ModelState.CLOSED)
+        self.assertEqual(backend.release_calls, 1)
+
+    def test_context_manager_exception_safety(self) -> None:
+        cfg_path = self._write_config()
+        backend = _MockBackend(cfg_path)
+
+        with self.assertRaisesRegex(ValueError, "boom"):
+            with backend:
+                self.assertEqual(backend._state, ModelState.LOADED)
+                raise ValueError("boom")
+
+        self.assertEqual(backend._state, ModelState.CLOSED)
+        self.assertEqual(backend.release_calls, 1)
+
+    def test_context_manager_edge_cases(self) -> None:
+        # Entering an already-loaded model works and closes it on exit
+        cfg_path = self._write_config()
+        backend = _MockBackend(cfg_path)
+        backend.load()
+        with backend as active:
+            self.assertIs(active, backend)
+            self.assertEqual(backend._state, ModelState.LOADED)
+        self.assertEqual(backend._state, ModelState.CLOSED)
+        self.assertEqual(backend.release_calls, 1)
+
+        # Entering a CLOSED model raises RuntimeError
+        with self.assertRaises(RuntimeError):
+            with backend:
+                pass
+
+        # Manually calling close() inside the with block does not raise on exit
+        backend2 = _MockBackend(cfg_path)
+        with backend2:
+            backend2.close()
+            self.assertEqual(backend2._state, ModelState.CLOSED)
+        self.assertEqual(backend2._state, ModelState.CLOSED)
+        self.assertEqual(backend2.release_calls, 1)
+
+    def test_run_with_details_outputs_and_timings(self) -> None:
+        cfg_path = self._write_config({"output_order": ["out_b", "out_a"]})
+        native_outputs = {"out_a": (1, 2), "out_b": (1, 2)}
+
+        def _fake_infer(x: np.ndarray) -> list[np.ndarray]:
+            return [x + 1, x + 2]
+
+        backend = _MockBackend(
+            cfg_path,
+            processing=_ScaleAndSumProcessing,
+            native_outputs=native_outputs,
+            infer_fn=_fake_infer,
+        )
+        inp = np.array([1.0, 2.0], dtype=np.float32)
+
+        with backend:
+            result = backend.run_with_details(inp)
+            self.assertIsInstance(result, InferenceResult)
+
+            # Raw outputs reflect output_order ([out_b, out_a] -> [x+2, x+1]) before postprocess
+            self.assertEqual(len(result.raw_outputs), 2)
+            np.testing.assert_array_equal(result.raw_outputs[0], inp * 2 + 2)
+            np.testing.assert_array_equal(result.raw_outputs[1], inp * 2 + 1)
+
+            # Final output reflects postprocess(raw_outputs)
+            self.assertEqual(len(result.output), 2)
+            np.testing.assert_array_equal(result.output[0], inp * 2 + 12)
+            np.testing.assert_array_equal(result.output[1], inp * 2 + 11)
+
+            # Timings keys and invariants
+            self.assertEqual(
+                set(result.timings.keys()),
+                {"preprocess_ms", "infer_ms", "postprocess_ms", "total_ms"},
+            )
+            for value in result.timings.values():
+                self.assertIsInstance(value, float)
+                self.assertGreaterEqual(value, 0.0)
+
+            stage_sum = (
+                result.timings["preprocess_ms"]
+                + result.timings["infer_ms"]
+                + result.timings["postprocess_ms"]
+            )
+            self.assertAlmostEqual(result.timings["total_ms"], stage_sum, places=6)
+
+            # run() remains backward-compatible and returns only postprocessed output
+            run_out = backend.run(inp)
+            self.assertEqual(len(run_out), 2)
+            np.testing.assert_array_equal(run_out[0], result.output[0])
+            np.testing.assert_array_equal(run_out[1], result.output[1])
+
+    def test_run_with_details_state_guards(self) -> None:
+        cfg_path = self._write_config()
+        backend = _MockBackend(cfg_path)
+        x = np.zeros((1,), dtype=np.float32)
+
+        with self.assertRaisesRegex(RuntimeError, "CREATED"):
+            backend.run_with_details(x)
+
+        backend.load()
+        backend.close()
+
+        with self.assertRaisesRegex(RuntimeError, "CLOSED"):
+            backend.run_with_details(x)
 
 
 if __name__ == "__main__":
