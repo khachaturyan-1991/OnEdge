@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import asdict
+from datetime import datetime, timezone
+from enum import Enum, auto
+import json
+import os
+from pathlib import Path
+import platform
+import socket
+import tempfile
+import time
+from typing import Any
+import uuid
+
+import numpy as np
+from typing_extensions import Self, final
+
+from benchmark.config import BenchmarkConfig
+from benchmark.report import (
+    BenchmarkReport,
+    LatencyMetrics,
+    SoakMetrics,
+    save_report,
+)
+from loader import LoadCore, load_model
+from processing import get_processing
+from telemetry import NoopTelemetryCollector, TelemetryCollector, TelemetrySample, create_telemetry_collector
+
+
+class BenchmarkState(Enum):
+    CREATED = auto()
+    READY = auto()
+    CLOSED = auto()
+
+
+def _collect_device_info() -> dict[str, Any]:
+    return {
+        "hostname": socket.gethostname(),
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "python_version": platform.python_version(),
+    }
+
+
+def _sample_to_dict(sample: TelemetrySample) -> dict[str, Any]:
+    return asdict(sample)
+
+
+class BenchmarkCore(ABC):
+    """Abstract base class for benchmarks following the Template Method pattern.
+
+    Lifecycle:
+        CREATED -> READY -> CLOSED
+    """
+
+    def __init__(self, config: BenchmarkConfig) -> None:
+        self.config = config
+        self.model: LoadCore | None = None
+        self.telemetry: TelemetryCollector | None = None
+        self._state: BenchmarkState = BenchmarkState.CREATED
+        self._telemetry_running: bool = False
+
+    def _build_loader_config_dict(self) -> dict[str, Any]:
+        model_cfg = self.config.model
+        cfg: dict[str, Any] = {
+            "model_path": model_cfg.path,
+            **model_cfg.backend_options,
+        }
+        if model_cfg.backend is not None:
+            cfg["backend"] = model_cfg.backend
+        if model_cfg.input_layout is not None:
+            cfg["input_layout"] = model_cfg.input_layout
+        if model_cfg.target_input_layout is not None:
+            cfg["target_input_layout"] = model_cfg.target_input_layout
+        if model_cfg.output_order is not None:
+            cfg["output_order"] = list(model_cfg.output_order)
+        if self.config.processing.params:
+            cfg["processing"] = dict(self.config.processing.params)
+        return cfg
+
+    @final
+    def setup(self) -> None:
+        if self._state is BenchmarkState.READY:
+            return
+        if self._state is BenchmarkState.CLOSED:
+            raise RuntimeError("setup() not allowed in state CLOSED")
+
+        loader_cfg = self._build_loader_config_dict()
+        processing_cls = get_processing(self.config.processing.name)
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp:
+                json.dump(loader_cfg, tmp)
+                tmp_path = Path(tmp.name)
+
+            self.model = load_model(str(tmp_path), processing_cls)
+            self.model.load()
+        except Exception:
+            self.teardown()
+            raise
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        if self.config.telemetry.enabled:
+            self.telemetry = create_telemetry_collector(self.config.telemetry.source)
+        else:
+            self.telemetry = NoopTelemetryCollector()
+
+        if "accuracy" in self.config.benchmark.modes:
+            try:
+                self._setup_task()
+            except Exception:
+                self.teardown()
+                raise
+
+        self._state = BenchmarkState.READY
+
+    @final
+    def teardown(self) -> None:
+        if self._state is BenchmarkState.CLOSED:
+            return
+
+        try:
+            if self.telemetry is not None and self._telemetry_running:
+                try:
+                    self.telemetry.stop()
+                finally:
+                    self._telemetry_running = False
+        finally:
+            if self.model is not None:
+                try:
+                    self.model.close()
+                except RuntimeError:
+                    # Model may still be in CREATED state if load() failed early.
+                    pass
+                self.model = None
+            self.telemetry = None
+            self._state = BenchmarkState.CLOSED
+
+    @final
+    def __enter__(self) -> Self:
+        if self._state is BenchmarkState.CREATED:
+            self.setup()
+        elif self._state is BenchmarkState.CLOSED:
+            raise RuntimeError("Cannot enter context manager in state CLOSED")
+        return self
+
+    @final
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.teardown()
+
+    @final
+    def run(self) -> BenchmarkReport:
+        try:
+            if self._state is BenchmarkState.CREATED:
+                self.setup()
+            elif self._state is BenchmarkState.CLOSED:
+                raise RuntimeError("run() not allowed in state CLOSED")
+
+            assert self.model is not None
+            modes = self.config.benchmark.modes
+
+            latency_metrics: LatencyMetrics | None = None
+            soak_metrics: SoakMetrics | None = None
+            accuracy_metrics: dict[str, float] | None = None
+
+            needs_sample = ("latency" in modes) or ("soak" in modes) or (
+                self.config.benchmark.warmup_runs > 0
+            )
+            sample = self._get_sample_input() if needs_sample else None
+
+            if self.config.benchmark.warmup_runs > 0 and sample is not None:
+                self._run_warmup(sample)
+
+            for mode in modes:
+                if mode == "latency":
+                    latency_metrics = self._run_latency(sample)
+                elif mode == "soak":
+                    soak_metrics = self._run_soak(sample)
+                elif mode == "accuracy":
+                    accuracy_metrics = self._run_accuracy()
+
+            now = datetime.now(timezone.utc)
+            run_id = f"{self.config.run_name}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            report = BenchmarkReport(
+                run_id=run_id,
+                run_name=self.config.run_name,
+                timestamp_utc=now.isoformat(),
+                device=_collect_device_info(),
+                model={
+                    "path": self.config.model.path,
+                    "backend": type(self.model).__name__,
+                    "input_details": dict(self.model.input_details),
+                    "output_details": dict(self.model.output_details),
+                },
+                config=asdict(self.config),
+                latency=latency_metrics,
+                soak=soak_metrics,
+                accuracy=accuracy_metrics,
+            )
+            save_report(report, self.config.output.dir)
+            return report
+        finally:
+            self.teardown()
+
+    @final
+    def _run_warmup(self, sample: Any) -> None:
+        assert self.model is not None
+        for _ in range(self.config.benchmark.warmup_runs):
+            self.model.run(sample)
+
+    @final
+    def _run_latency(self, sample: Any) -> LatencyMetrics:
+        assert self.model is not None
+        runs = self.config.benchmark.latency_runs
+        totals: list[float] = []
+        preprocesses: list[float] = []
+        infers: list[float] = []
+        postprocesses: list[float] = []
+
+        for _ in range(runs):
+            result = self.model.run_with_details(sample)
+            timings = result.timings
+            totals.append(float(timings["total_ms"]))
+            preprocesses.append(float(timings["preprocess_ms"]))
+            infers.append(float(timings["infer_ms"]))
+            postprocesses.append(float(timings["postprocess_ms"]))
+
+        arr = np.asarray(totals, dtype=np.float64)
+        mean_ms = float(np.mean(arr))
+        fps = 1000.0 / mean_ms if mean_ms > 0.0 else 0.0
+
+        return LatencyMetrics(
+            runs=runs,
+            mean_ms=mean_ms,
+            std_ms=float(np.std(arr)),
+            min_ms=float(np.min(arr)),
+            max_ms=float(np.max(arr)),
+            p50_ms=float(np.percentile(arr, 50)),
+            p95_ms=float(np.percentile(arr, 95)),
+            p99_ms=float(np.percentile(arr, 99)),
+            mean_preprocess_ms=float(np.mean(preprocesses)),
+            mean_infer_ms=float(np.mean(infers)),
+            mean_postprocess_ms=float(np.mean(postprocesses)),
+            fps=fps,
+        )
+
+    @final
+    def _run_soak(self, sample: Any) -> SoakMetrics:
+        assert self.model is not None
+        duration_s = float(self.config.benchmark.soak_duration_s)
+        interval_s = self.config.telemetry.interval_ms / 1000.0
+
+        samples: list[TelemetrySample] = []
+        frame_timestamps: list[float] = []
+
+        if self.telemetry is not None:
+            self.telemetry.start()
+            self._telemetry_running = True
+
+        start = time.perf_counter()
+        next_sample_at = start
+        try:
+            while True:
+                now = time.perf_counter()
+                if now - start >= duration_s:
+                    break
+                self.model.run(sample)
+                done = time.perf_counter()
+                frame_timestamps.append(done - start)
+                if (
+                    self.telemetry is not None
+                    and done >= next_sample_at
+                ):
+                    reading = self.telemetry.sample()
+                    if reading is not None:
+                        samples.append(reading)
+                    next_sample_at = done + interval_s
+        finally:
+            if self.telemetry is not None and self._telemetry_running:
+                stopped_samples = self.telemetry.stop()
+                self._telemetry_running = False
+                if not samples and stopped_samples:
+                    samples = list(stopped_samples)
+
+        elapsed = max(time.perf_counter() - start, 1e-9)
+        total_frames = len(frame_timestamps)
+        fps = total_frames / elapsed
+
+        window_s = duration_s * 0.2
+        if window_s > 0.0 and total_frames > 0:
+            initial_frames = sum(1 for t in frame_timestamps if t <= window_s)
+            final_frames = sum(
+                1 for t in frame_timestamps if t >= max(0.0, elapsed - window_s)
+            )
+            initial_fps = initial_frames / window_s
+            final_fps = final_frames / window_s
+        else:
+            initial_fps = fps
+            final_fps = fps
+
+        if initial_fps > 0.0:
+            thermal_throttle_pct = max(
+                0.0, (initial_fps - final_fps) / initial_fps * 100.0
+            )
+        else:
+            thermal_throttle_pct = 0.0
+
+        temps = [s.temp_c for s in samples if s.temp_c is not None]
+        powers = [s.power_w for s in samples if s.power_w is not None]
+
+        avg_temp_c = float(np.mean(temps)) if temps else None
+        peak_temp_c = float(np.max(temps)) if temps else None
+        avg_power_w = float(np.mean(powers)) if powers else None
+        peak_power_w = float(np.max(powers)) if powers else None
+        fps_per_watt = (
+            fps / avg_power_w
+            if avg_power_w is not None and avg_power_w > 0.0
+            else None
+        )
+
+        return SoakMetrics(
+            duration_s=elapsed,
+            total_frames=total_frames,
+            fps=fps,
+            initial_fps=initial_fps,
+            final_fps=final_fps,
+            thermal_throttle_pct=thermal_throttle_pct,
+            avg_temp_c=avg_temp_c,
+            peak_temp_c=peak_temp_c,
+            avg_power_w=avg_power_w,
+            peak_power_w=peak_power_w,
+            fps_per_watt=fps_per_watt,
+            telemetry_scope=self.config.telemetry.source if self.config.telemetry.enabled else "disabled",
+            telemetry_samples=[_sample_to_dict(s) for s in samples],
+        )
+
+    @final
+    def _run_accuracy(self) -> dict[str, float]:
+        metrics = self._evaluate_accuracy()
+        if not isinstance(metrics, dict):
+            raise TypeError(
+                f"_evaluate_accuracy() must return dict[str, float], got {type(metrics).__name__}"
+            )
+        return {str(k): float(v) for k, v in metrics.items()}
+
+    # ----- subclass hooks -----
+
+    def _setup_task(self) -> None:
+        """Optional hook for loading task datasets/annotations when accuracy mode is active."""
+
+    def _get_sample_input(self) -> Any:
+        """Generate a synthetic sample input matching the configured model/processing pipeline."""
+        assert self.model is not None
+        rng = np.random.default_rng(self.config.benchmark.seed)
+
+        if self.config.processing.name.lower() == "none":
+            if self.model.input_details:
+                raw_shape = next(iter(self.model.input_details.values()))
+                concrete_shape = tuple(
+                    dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else 1
+                    for dim in raw_shape
+                )
+            else:
+                concrete_shape = (1, 3, 640, 640)
+
+            model_dtype = getattr(self.model, "input_dtype", None)
+            if model_dtype is not None and np.dtype(model_dtype) == np.uint8:
+                return rng.integers(0, 256, size=concrete_shape, dtype=np.uint8)
+            return rng.random(size=concrete_shape, dtype=np.float32)
+
+        image_size = self.config.processing.params.get("image_size")
+        if isinstance(image_size, (list, tuple)) and len(image_size) >= 2:
+            h, w = int(image_size[-2]), int(image_size[-1])
+        elif self.model.input_details:
+            raw_shape = next(iter(self.model.input_details.values()))
+            dims = [
+                dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else 640
+                for dim in raw_shape
+            ]
+            if len(dims) == 4:
+                # NCHW (N, 3, H, W) vs NHWC (N, H, W, 3)
+                if dims[1] in (1, 3) and dims[3] not in (1, 3):
+                    h, w = dims[2], dims[3]
+                else:
+                    h, w = dims[1], dims[2]
+            elif len(dims) == 3:
+                if dims[0] in (1, 3) and dims[2] not in (1, 3):
+                    h, w = dims[1], dims[2]
+                else:
+                    h, w = dims[0], dims[1]
+            else:
+                h, w = 640, 640
+        else:
+            h, w = 640, 640
+
+        return rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+
+    @abstractmethod
+    def _evaluate_accuracy(self) -> dict[str, float]:
+        """Run task-specific accuracy evaluation and return scalar metrics."""
+
+
+class SyntheticBenchmark(BenchmarkCore):
+    """Concrete BenchmarkCore for dataset-free latency and soak runs."""
+
+    def _evaluate_accuracy(self) -> dict[str, float]:
+        raise ValueError(
+            "Accuracy mode requires a dataset-backed benchmark task "
+            "(e.g., coco_detection, market_reid), not 'synthetic'."
+        )

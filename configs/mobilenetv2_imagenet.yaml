@@ -1,23 +1,28 @@
-name: mobilenetv2_imagenet
-task: classification
-warmup_runs: 5
-num_runs: 100
-telemetry_source: auto
-output_dir: results
+run_name: mobilenetv2_imagenet
+
+model:
+  path: models/mobilenetv2.onnx
+  input_layout: NCHW
+
+processing:
+  name: mobilenetv2
+  params:
+    image_size: [3, 224, 224]
 
 dataset:
-  name: synthetic
-  num_samples: 100
-  shape: [224, 224, 3]
+  format: synthetic
 
-targets:
-  - name: onnx_fp32
-    config_path: configs/mobilenetv2_onnx.json
-    processing: mobilenetv2
-    reference: true
-  - name: hailo8l
-    config_path: configs/mobilenetv2_hailo.json
-    processing: mobilenetv2
-  - name: qcom_htp
-    config_path: configs/mobilenetv2_qcom.json
-    processing: mobilenetv2
+benchmark:
+  modes: [latency, soak]
+  warmup_runs: 20
+  latency_runs: 100
+  soak_duration_s: 60.0
+  seed: 42
+
+telemetry:
+  enabled: true
+  source: auto
+  interval_ms: 500
+
+output:
+  dir: ./results

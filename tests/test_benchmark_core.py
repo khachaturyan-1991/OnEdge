@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+try:
+    import typing_extensions  # noqa: F401
+except ModuleNotFoundError:
+    import typing
+
+    sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
+
+from benchmark.config import (  # noqa: E402
+    BenchmarkConfig,
+    BenchmarkSettings,
+    DatasetConfig,
+    ModelConfig,
+    OutputConfig,
+    ProcessingConfig,
+    TelemetryConfig,
+)
+from benchmark.core import BenchmarkCore, BenchmarkState, SyntheticBenchmark  # noqa: E402
+from benchmark.report import (  # noqa: E402
+    BenchmarkReport,
+    LatencyMetrics,
+    SoakMetrics,
+    format_summary_table,
+)
+from loader.load_core import LoadCore, ModelState  # noqa: E402
+import main as cli_main  # noqa: E402
+from processing.processing_core import ProcessingCore  # noqa: E402
+from telemetry.base import TelemetryCollector, TelemetrySample  # noqa: E402
+
+
+class _DummyLoadModel(LoadCore):
+    def __init__(
+        self,
+        config_path: str,
+        processing: type[ProcessingCore] | None = None,
+        input_details: dict[str, Any] | None = None,
+        input_dtype: np.dtype[Any] | type[Any] | None = None,
+        fail_on_run: bool = False,
+    ) -> None:
+        super().__init__(config_path=config_path, processing=processing)
+        self._custom_input_details = input_details or {"images": (None, 3, 8, 8)}
+        self.input_dtype = np.dtype(input_dtype) if input_dtype is not None else np.dtype(np.float32)
+        self._fail_on_run = fail_on_run
+        self.run_inputs: list[Any] = []
+        self.released = False
+
+    def _load_model(self) -> None:
+        pass
+
+    def _load_io_details(self) -> None:
+        self.input_details = dict(self._custom_input_details)
+        self.output_details = {"logits": (1, 10)}
+
+    def _infer(self, x: Any) -> list[np.ndarray]:
+        if self._fail_on_run:
+            raise RuntimeError("inference exploded")
+        self.run_inputs.append(x)
+        return [np.zeros((1, 10), dtype=np.float32)]
+
+    def _release_resources(self) -> None:
+        self.released = True
+
+
+class _DummyTelemetry(TelemetryCollector):
+    def __init__(self) -> None:
+        self.started = False
+        self.stopped = False
+        self._counter = 0
+
+    def start(self) -> None:
+        self.started = True
+
+    def sample(self) -> TelemetrySample | None:
+        self._counter += 1
+        return TelemetrySample(
+            timestamp=float(self._counter),
+            power_w=4.0 + self._counter,
+            temp_c=40.0 + self._counter,
+        )
+
+    def stop(self) -> list[TelemetrySample]:
+        self.stopped = True
+        return []
+
+
+class _FakeImageProcessing(ProcessingCore):
+    def preprocess(self, x: Any) -> Any:
+        # Expects HWC uint8 image; returns NCHW float32
+        arr = np.asarray(x, dtype=np.float32)
+        return np.transpose(arr, (2, 0, 1))[None, ...]
+
+    def postprocess(self, x: Any) -> Any:
+        return x
+
+
+class _DatasetBackedBenchmark(BenchmarkCore):
+    def __init__(self, config: BenchmarkConfig) -> None:
+        super().__init__(config)
+        self.setup_task_calls = 0
+
+    def _setup_task(self) -> None:
+        self.setup_task_calls += 1
+
+    def _evaluate_accuracy(self) -> dict[str, float]:
+        return {"mAP50": 0.75, "mAP50_95": 0.52}
+
+
+class TestBenchmarkCore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _make_config(
+        self,
+        modes: list[str] | None = None,
+        processing_name: str = "none",
+        processing_params: dict[str, Any] | None = None,
+        soak_duration_s: float = 0.05,
+    ) -> BenchmarkConfig:
+        return BenchmarkConfig(
+            run_name="unit_bench",
+            model=ModelConfig(path=str(self.tmp_path / "model.onnx")),
+            processing=ProcessingConfig(
+                name=processing_name,
+                params=processing_params or {},
+            ),
+            dataset=DatasetConfig(format="synthetic"),
+            benchmark=BenchmarkSettings(
+                modes=modes or ["latency", "soak"],
+                warmup_runs=2,
+                latency_runs=5,
+                soak_duration_s=soak_duration_s,
+                seed=123,
+            ),
+            telemetry=TelemetryConfig(enabled=True, source="auto", interval_ms=1),
+            output=OutputConfig(dir=str(self.tmp_path / "results")),
+        )
+
+    def test_synthetic_benchmark_end_to_end_and_report_files(self) -> None:
+        cfg = self._make_config(modes=["latency", "soak"], soak_duration_s=0.05)
+        dummy_model_holder: list[_DummyLoadModel] = []
+        dummy_tel = _DummyTelemetry()
+
+        def _fake_load_model(config_path: str, processing: Any = None) -> _DummyLoadModel:
+            m = _DummyLoadModel(config_path, processing=processing)
+            dummy_model_holder.append(m)
+            return m
+
+        with (
+            patch("benchmark.core.load_model", side_effect=_fake_load_model),
+            patch("benchmark.core.create_telemetry_collector", return_value=dummy_tel),
+        ):
+            bench = SyntheticBenchmark(cfg)
+            report = bench.run()
+
+        self.assertIsInstance(report, BenchmarkReport)
+        self.assertEqual(report.run_name, "unit_bench")
+        self.assertEqual(report.model["backend"], "_DummyLoadModel")
+
+        # Latency metrics
+        self.assertIsNotNone(report.latency)
+        assert report.latency is not None
+        self.assertIsInstance(report.latency, LatencyMetrics)
+        self.assertEqual(report.latency.runs, 5)
+        self.assertGreater(report.latency.fps, 0.0)
+        self.assertLessEqual(report.latency.min_ms, report.latency.p50_ms)
+        self.assertLessEqual(report.latency.p50_ms, report.latency.p95_ms)
+        self.assertLessEqual(report.latency.p95_ms, report.latency.p99_ms)
+        self.assertLessEqual(report.latency.p99_ms, report.latency.max_ms)
+
+        # Soak metrics + telemetry
+        self.assertIsNotNone(report.soak)
+        assert report.soak is not None
+        self.assertIsInstance(report.soak, SoakMetrics)
+        self.assertGreater(report.soak.total_frames, 0)
+        self.assertGreater(report.soak.fps, 0.0)
+        self.assertTrue(dummy_tel.started)
+        self.assertTrue(dummy_tel.stopped)
+        self.assertIsNotNone(report.soak.avg_temp_c)
+        self.assertIsNotNone(report.soak.avg_power_w)
+        self.assertIsNotNone(report.soak.fps_per_watt)
+        self.assertAlmostEqual(
+            report.soak.fps_per_watt,  # type: ignore[arg-type]
+            report.soak.fps / report.soak.avg_power_w,  # type: ignore[operator]
+            places=6,
+        )
+
+        # Report files written and summary formatted
+        report_json = Path(cfg.output.dir) / report.run_id / "report.json"
+        resolved_yaml = Path(cfg.output.dir) / report.run_id / "resolved_config.yaml"
+        self.assertTrue(report_json.is_file())
+        self.assertTrue(resolved_yaml.is_file())
+        loaded_json = json.loads(report_json.read_text(encoding="utf-8"))
+        self.assertEqual(loaded_json["run_id"], report.run_id)
+
+        summary = format_summary_table(report)
+        self.assertIn("Latency (5 runs):", summary)
+        self.assertIn("Soak (", summary)
+
+        # Teardown ran
+        self.assertEqual(bench._state, BenchmarkState.CLOSED)
+        self.assertTrue(dummy_model_holder[0].released)
+        self.assertEqual(dummy_model_holder[0]._state, ModelState.CLOSED)
+
+    def test_synthetic_input_generation_none_vs_processing(self) -> None:
+        # 1. processing.name == "none" -> raw tensor with dynamic dim replaced by 1
+        cfg_none = self._make_config(modes=["latency"])
+        models_none: list[_DummyLoadModel] = []
+
+        def _load_uint8(config_path: str, processing: Any = None) -> _DummyLoadModel:
+            m = _DummyLoadModel(
+                config_path,
+                processing=processing,
+                input_details={"images": ("batch", 16, 16, 3)},
+                input_dtype=np.uint8,
+            )
+            models_none.append(m)
+            return m
+
+        with patch("benchmark.core.load_model", side_effect=_load_uint8):
+            SyntheticBenchmark(cfg_none).run()
+
+        sample_none = models_none[0].run_inputs[0]
+        self.assertEqual(sample_none.shape, (1, 16, 16, 3))
+        self.assertEqual(sample_none.dtype, np.uint8)
+
+        # 2. Active ProcessingCore -> RGB uint8 image (H, W, 3) from image_size
+        cfg_proc = self._make_config(
+            modes=["latency"],
+            processing_name="fake_proc",
+            processing_params={"image_size": [3, 12, 16]},
+        )
+        models_proc: list[_DummyLoadModel] = []
+
+        def _load_proc(config_path: str, processing: Any = None) -> _DummyLoadModel:
+            m = _DummyLoadModel(config_path, processing=processing)
+            models_proc.append(m)
+            return m
+
+        with (
+            patch("benchmark.core.load_model", side_effect=_load_proc),
+            patch("benchmark.core.get_processing", return_value=_FakeImageProcessing),
+        ):
+            SyntheticBenchmark(cfg_proc).run()
+
+        # _FakeImageProcessing converts (12, 16, 3) HWC -> (1, 3, 12, 16) NCHW float32
+        sample_proc = models_proc[0].run_inputs[0]
+        self.assertEqual(sample_proc.shape, (1, 3, 12, 16))
+        self.assertEqual(sample_proc.dtype, np.float32)
+
+    def test_synthetic_accuracy_raises_and_tears_down_cleanly(self) -> None:
+        cfg = self._make_config(modes=["accuracy"])
+        holder: list[_DummyLoadModel] = []
+
+        def _fake_load(config_path: str, processing: Any = None) -> _DummyLoadModel:
+            m = _DummyLoadModel(config_path, processing=processing)
+            holder.append(m)
+            return m
+
+        with patch("benchmark.core.load_model", side_effect=_fake_load):
+            bench = SyntheticBenchmark(cfg)
+            with self.assertRaises(ValueError):
+                bench.run()
+
+        self.assertEqual(bench._state, BenchmarkState.CLOSED)
+        self.assertTrue(holder[0].released)
+
+    def test_custom_benchmark_runs_all_modes_and_skips_setup_task_when_no_accuracy(self) -> None:
+        # With accuracy -> _setup_task() called once and accuracy reported
+        cfg_all = self._make_config(modes=["latency", "soak", "accuracy"], soak_duration_s=0.02)
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _DummyLoadModel(p, processing=processing),
+        ):
+            bench_all = _DatasetBackedBenchmark(cfg_all)
+            report = bench_all.run()
+
+        self.assertEqual(bench_all.setup_task_calls, 1)
+        self.assertEqual(report.accuracy, {"mAP50": 0.75, "mAP50_95": 0.52})
+
+        # Without accuracy -> _setup_task() skipped
+        cfg_no_acc = self._make_config(modes=["latency"])
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _DummyLoadModel(p, processing=processing),
+        ):
+            bench_no_acc = _DatasetBackedBenchmark(cfg_no_acc)
+            report2 = bench_no_acc.run()
+
+        self.assertEqual(bench_no_acc.setup_task_calls, 0)
+        self.assertIsNone(report2.accuracy)
+
+    def test_exception_during_inference_still_calls_teardown(self) -> None:
+        cfg = self._make_config(modes=["soak"], soak_duration_s=1.0)
+        cfg = BenchmarkConfig(
+            run_name=cfg.run_name,
+            model=cfg.model,
+            processing=cfg.processing,
+            dataset=cfg.dataset,
+            benchmark=BenchmarkSettings(
+                modes=["soak"],
+                warmup_runs=0,
+                latency_runs=0,
+                soak_duration_s=1.0,
+            ),
+            telemetry=cfg.telemetry,
+            output=cfg.output,
+        )
+        holder: list[_DummyLoadModel] = []
+        dummy_tel = _DummyTelemetry()
+
+        def _failing_load(config_path: str, processing: Any = None) -> _DummyLoadModel:
+            m = _DummyLoadModel(config_path, processing=processing, fail_on_run=True)
+            holder.append(m)
+            return m
+
+        with (
+            patch("benchmark.core.load_model", side_effect=_failing_load),
+            patch("benchmark.core.create_telemetry_collector", return_value=dummy_tel),
+        ):
+            bench = SyntheticBenchmark(cfg)
+            with self.assertRaisesRegex(RuntimeError, "inference exploded"):
+                bench.run()
+
+        self.assertEqual(bench._state, BenchmarkState.CLOSED)
+        self.assertTrue(holder[0].released)
+        self.assertTrue(dummy_tel.stopped)
+
+    def test_cli_main_end_to_end(self) -> None:
+        yaml_path = self.tmp_path / "cli_bench.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "run_name: cli_smoke",
+                    f"model:\n  path: {self.tmp_path / 'dummy.onnx'}",
+                    "benchmark:",
+                    "  modes: [latency]",
+                    "  warmup_runs: 1",
+                    "  latency_runs: 3",
+                    f"output:\n  dir: {self.tmp_path / 'cli_results'}",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _DummyLoadModel(p, processing=processing),
+        ):
+            exit_code = cli_main.main(["--config", str(yaml_path), "--modes", "latency"])
+
+        self.assertEqual(exit_code, 0)
+        reports = list((self.tmp_path / "cli_results").glob("*/report.json"))
+        self.assertEqual(len(reports), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

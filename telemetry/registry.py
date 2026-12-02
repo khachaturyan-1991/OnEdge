@@ -29,4 +29,6 @@ def get_telemetry_collector(
     return factory(**kwargs)
 
 
-__all__ = ["get_telemetry_collector"]
+create_telemetry_collector = get_telemetry_collector
+
+__all__ = ["create_telemetry_collector", "get_telemetry_collector"]

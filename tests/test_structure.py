@@ -17,7 +17,12 @@ except ModuleNotFoundError:
     sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
 
 import loader  # noqa: E402
-from benchmark import BackendTargetConfig, BenchmarkConfig, BenchmarkRunner  # noqa: E402
+from benchmark import (  # noqa: E402
+    BenchmarkConfig,
+    ModelConfig,
+    SyntheticBenchmark,
+    create_benchmark,
+)
 from benchmark.datasets import SyntheticDataset  # noqa: E402
 from benchmark.drift import compute_tensor_drift  # noqa: E402
 from processing import EmptyProcessing, get_processing, list_processing  # noqa: E402
@@ -80,13 +85,11 @@ class TestOnEdgeStructure(unittest.TestCase):
         self.assertAlmostEqual(drift["cosine_similarity"], 1.0, places=6)
 
         cfg = BenchmarkConfig(
-            name="smoke",
-            task="detection",
-            targets=(BackendTargetConfig(name="onnx", config_path="c.json"),),
+            run_name="smoke",
+            model=ModelConfig(path="model.onnx"),
         )
-        runner = BenchmarkRunner(config=cfg)
-        with self.assertRaises(NotImplementedError):
-            runner.run()
+        runner = create_benchmark(cfg)
+        self.assertIsInstance(runner, SyntheticBenchmark)
 
     def test_loader_and_processing_have_zero_benchmark_or_telemetry_imports(self) -> None:
         forbidden = {"benchmark", "telemetry"}
