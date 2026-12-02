@@ -70,6 +70,7 @@ class _FakeHarness:
         self.output_streams = output_streams
         self.last_input_buffer: np.ndarray | None = None
         self.bound_outputs: dict[str, np.ndarray] = {}
+        self.lifecycle_events: list[str] = []
 
         self.input_binding = MagicMock()
         self.input_binding.set_buffer.side_effect = self._record_input
@@ -78,6 +79,8 @@ class _FakeHarness:
         self.bindings.input.return_value = self.input_binding
 
         self.configured_model = MagicMock()
+        self.configured_model.__enter__.side_effect = self._enter_configured
+        self.configured_model.__exit__.side_effect = self._exit_configured
         self.configured_model.create_bindings.side_effect = self._create_bindings
         self.configured_model.run.side_effect = self._run
 
@@ -89,12 +92,30 @@ class _FakeHarness:
         self.infer_model.configure.return_value = self.configured_model
 
         self.vdevice_instance = MagicMock()
+        self.vdevice_instance.__enter__.side_effect = self._enter_vdevice
+        self.vdevice_instance.__exit__.side_effect = self._exit_vdevice
         self.vdevice_instance.create_infer_model.return_value = self.infer_model
 
         self.vdevice_cls = MagicMock(return_value=self.vdevice_instance)
         self.vdevice_cls.create_params.return_value = types.SimpleNamespace(
             scheduling_algorithm=None
         )
+
+    def _enter_vdevice(self, *args: Any) -> MagicMock:
+        self.lifecycle_events.append("vdevice.enter")
+        return self.vdevice_instance
+
+    def _exit_vdevice(self, *args: Any) -> bool:
+        self.lifecycle_events.append("vdevice.exit")
+        return False
+
+    def _enter_configured(self, *args: Any) -> MagicMock:
+        self.lifecycle_events.append("configured.enter")
+        return self.configured_model
+
+    def _exit_configured(self, *args: Any) -> bool:
+        self.lifecycle_events.append("configured.exit")
+        return False
 
     def _record_input(self, buf: np.ndarray) -> None:
         self.last_input_buffer = buf
@@ -195,7 +216,8 @@ class TestLoadHailoDtypes(unittest.TestCase):
             self.assertIsNone(loader.input_dtype)
             self.assertEqual(loader.input_dtypes, {})
             self.assertEqual(loader.output_dtypes, {})
-            harness.vdevice_instance.release.assert_called_once()
+            harness.vdevice_instance.__exit__.assert_called_once()
+            harness.configured_model.__exit__.assert_called_once()
 
     def test_string_config_override_input_and_outputs(self) -> None:
         in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
@@ -311,12 +333,148 @@ class TestLoadHailoDtypes(unittest.TestCase):
                         for supported in ("uint8", "uint16", "float32"):
                             self.assertIn(supported, err_msg)
 
-                    # Rollback-on-error must release VDevice and clear state.
-                    harness.vdevice_instance.release.assert_called_once()
+                    # Rollback-on-error must unwind VDevice via ExitStack and clear state.
+                    harness.vdevice_instance.__exit__.assert_called_once()
+                    self.assertIsNone(loader._exit_stack)
                     self.assertIsNone(loader._target)
                     self.assertIsNone(loader._input_dtype)
                     self.assertEqual(loader._output_dtypes, {})
                     self.assertEqual(loader._outputs, {})
+
+
+class TestLoadHailoLifecycleAndTimeout(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+        self.hef_path = self.tmp_path / "model.hef"
+        self.hef_path.write_bytes(b"fake-hef")
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _write_config(self, extra: dict[str, Any] | None = None) -> str:
+        cfg: dict[str, Any] = {"model_path": str(self.hef_path)}
+        if extra:
+            cfg.update(extra)
+        cfg_path = self.tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(cfg_path)
+
+    def test_default_timeout_ms_is_1000(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        cfg_path = self._write_config()
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            self.assertEqual(loader._timeout_ms, 1000)
+            loader.load()
+            loader.run(np.zeros((2, 2, 3), dtype=np.uint8))
+            harness.configured_model.run.assert_called_once_with(
+                [harness.bindings], timeout=1000
+            )
+            loader.close()
+
+    def test_custom_timeout_ms_passed_to_run(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        cfg_path = self._write_config({"timeout_ms": 5000})
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            self.assertEqual(loader._timeout_ms, 5000)
+            loader.load()
+            loader.run(np.zeros((2, 2, 3), dtype=np.uint8))
+            harness.configured_model.run.assert_called_once_with(
+                [harness.bindings], timeout=5000
+            )
+            loader.close()
+
+    def test_invalid_timeout_ms_raises_value_error(self) -> None:
+        for bad_timeout in (0, -100, 1.5, "1000", True, False, None):
+            with self.subTest(timeout_ms=bad_timeout):
+                cfg_path = self._write_config({"timeout_ms": bad_timeout})
+                with self.assertRaises(ValueError):
+                    LoadHailo(cfg_path)
+
+    def test_teardown_exits_configured_model_before_vdevice(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        cfg_path = self._write_config()
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            loader.load()
+            loader.close()
+
+        self.assertEqual(
+            harness.lifecycle_events,
+            ["vdevice.enter", "configured.enter", "configured.exit", "vdevice.exit"],
+        )
+
+    def test_partial_failure_after_configure_unwinds_in_lifo_order(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        harness.configured_model.create_bindings.side_effect = RuntimeError(
+            "bindings failed"
+        )
+        cfg_path = self._write_config()
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            with self.assertRaisesRegex(RuntimeError, "bindings failed"):
+                loader.load()
+
+        self.assertEqual(
+            harness.lifecycle_events,
+            ["vdevice.enter", "configured.enter", "configured.exit", "vdevice.exit"],
+        )
+        self.assertIsNone(loader._exit_stack)
+        self.assertIsNone(loader._target)
+        self.assertIsNone(loader._configured_infer_model)
+
+    def test_partial_failure_before_configure_unwinds_vdevice(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        harness.vdevice_instance.create_infer_model.side_effect = RuntimeError(
+            "create_infer_model failed"
+        )
+        cfg_path = self._write_config()
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            with self.assertRaisesRegex(RuntimeError, "create_infer_model failed"):
+                loader.load()
+
+        self.assertEqual(
+            harness.lifecycle_events,
+            ["vdevice.enter", "vdevice.exit"],
+        )
+        harness.configured_model.__exit__.assert_not_called()
+        self.assertIsNone(loader._exit_stack)
+        self.assertIsNone(loader._target)
+
+    def test_close_is_idempotent_and_unwinds_exit_stack_once(self) -> None:
+        in_stream = _FakeStream((2, 2, 3), FormatType.UINT8)
+        out_stream = _FakeStream((4,), FormatType.FLOAT32)
+        harness = _FakeHarness(in_stream, {"out0": out_stream})
+        cfg_path = self._write_config()
+
+        with patch("loader.hailo.VDevice", harness.vdevice_cls):
+            loader = LoadHailo(cfg_path)
+            loader.load()
+            loader.close()
+            loader.close()
+            loader._release_resources()
+
+        harness.configured_model.__exit__.assert_called_once()
+        harness.vdevice_instance.__exit__.assert_called_once()
+        self.assertIsNone(loader._exit_stack)
 
 
 if __name__ == "__main__":

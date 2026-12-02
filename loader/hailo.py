@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,14 @@ def _resolve_stream_dtype(
     return FORMAT_TYPE_TO_DTYPE[native_fmt]
 
 
+def _validate_timeout_ms(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f"Invalid timeout_ms {value!r}: expected a positive integer (milliseconds)"
+        )
+    return value
+
+
 class LoadHailo(LoadCore):
     """Synchronous PyHailoRT inference for one input and one or more outputs.
 
@@ -119,6 +128,10 @@ class LoadHailo(LoadCore):
     ) -> None:
         super().__init__(config_path=config_path, processing=processing)
         self._model_path = self.config["model_path"]
+        self._timeout_ms: int = _validate_timeout_ms(
+            self.config.get("timeout_ms", 1000)
+        )
+        self._exit_stack: ExitStack | None = None
         self._target = None
         self._infer_model = None
         self._configured_infer_model = None
@@ -193,9 +206,12 @@ class LoadHailo(LoadCore):
             raise FileNotFoundError(path)
 
         try:
+            stack = ExitStack()
+            self._exit_stack = stack
+
             params = VDevice.create_params()
             params.scheduling_algorithm = HailoSchedulingAlgorithm.ROUND_ROBIN
-            self._target = VDevice(params)
+            self._target = stack.enter_context(VDevice(params))
             self._infer_model = self._target.create_infer_model(str(path))
 
             input_names = tuple(getattr(self._infer_model, "input_names", ()))
@@ -219,7 +235,9 @@ class LoadHailo(LoadCore):
                 self.config.get("output_dtype")
             )
 
-            self._configured_infer_model = self._infer_model.configure()
+            self._configured_infer_model = stack.enter_context(
+                self._infer_model.configure()
+            )
 
             self._outputs = {
                 name: np.empty(
@@ -267,13 +285,14 @@ class LoadHailo(LoadCore):
             )
         x = np.ascontiguousarray(x)
         self._bindings.input().set_buffer(x)
-        self._configured_infer_model.run([self._bindings], timeout=1000)
+        self._configured_infer_model.run([self._bindings], timeout=self._timeout_ms)
 
         return [self._outputs[name].copy() for name in self._output_names]
 
     def _release_resources(self) -> None:
         self._bindings = None
         self._outputs = {}
+        self._output_names = ()
         self._input_dtype = None
         self._output_dtypes = {}
         self.input_dtype = None
@@ -281,6 +300,8 @@ class LoadHailo(LoadCore):
         self.output_dtypes = {}
         self._configured_infer_model = None
         self._infer_model = None
-        if self._target is not None:
-            self._target.release()
-            self._target = None
+        self._target = None
+        if self._exit_stack is not None:
+            exit_stack = self._exit_stack
+            self._exit_stack = None
+            exit_stack.close()
