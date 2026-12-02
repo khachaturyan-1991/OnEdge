@@ -6,6 +6,9 @@ from processing.processing_core import ProcessingCore, EmptyProcessing
 
 class LoadONNX(LoadCore):
 
+    default_input_layout = "NCHW"
+    expects_batch_dim = True
+
     def __init__(
         self,
         config_path: str = "config.json",

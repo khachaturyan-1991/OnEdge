@@ -1,12 +1,51 @@
 from __future__ import annotations
 
-from typing_extensions import final
-from typing import Any, Final, Optional
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from enum import Enum, auto
 import json
+from typing import Any, Optional
 
-from processing.processing_core import ProcessingCore, EmptyProcessing
+import numpy as np
+from typing_extensions import final
+
+from processing.processing_core import EmptyProcessing, ProcessingCore
+
+_VALID_LAYOUTS = ("NCHW", "NHWC")
+
+
+def _validate_layout(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid {field_name} {value!r}: expected 'NCHW' or 'NHWC'"
+        )
+    normalized = value.strip().upper()
+    if normalized not in _VALID_LAYOUTS:
+        raise ValueError(
+            f"Unsupported {field_name} {value!r}: expected 'NCHW' or 'NHWC'"
+        )
+    return normalized
+
+
+def _validate_output_order(value: Any) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) == 0:
+        raise ValueError(
+            "Invalid output_order: expected a non-empty list or tuple of unique strings"
+        )
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(
+                f"Invalid output_order entry {item!r}: expected string"
+            )
+    if len(set(value)) != len(value):
+        raise ValueError(
+            "Invalid output_order: duplicate output names are not allowed"
+        )
+    return tuple(value)
 
 
 class ModelState(Enum):
@@ -23,12 +62,33 @@ class LoadCore(ABC):
         CREATED -> LOADED -> CLOSED
     """
 
+    default_input_layout: str | None = None
+    expects_batch_dim: bool = True
+
     def __init__(
         self,
         config_path: str = "config.json",
         processing: Optional[ProcessingCore] = None,
     ) -> None:
         self.config: dict[str, Any] = self._load_config(config_path)
+        self.input_details: dict[str, Any] = {}
+        self.output_details: dict[str, Any] = {}
+        self._source_input_layout: str | None = _validate_layout(
+            self.config.get("input_layout"), "input_layout"
+        )
+        target_override = _validate_layout(
+            self.config.get("target_input_layout"), "target_input_layout"
+        )
+        default_target = _validate_layout(
+            self.default_input_layout, "default_input_layout"
+        )
+        self._target_input_layout: str | None = (
+            target_override if target_override is not None else default_target
+        )
+        self._output_order: tuple[str, ...] | None = _validate_output_order(
+            self.config.get("output_order")
+        )
+        self._output_permutation: list[int] | None = None
         if processing is None:
             self.processing: ProcessingCore = EmptyProcessing()
         else:
@@ -49,7 +109,96 @@ class LoadCore(ABC):
 
         self._load_model()
         self._load_io_details()
+        self._prepare_output_order()
         self._state = ModelState.LOADED
+
+    def _prepare_output_order(self) -> None:
+        if self._output_order is None:
+            self._output_permutation = None
+            return
+
+        if not self.output_details:
+            raise ValueError(
+                "output_order requires the backend to populate output_details"
+            )
+
+        native_names = list(self.output_details.keys())
+        expected_set = set(native_names)
+        requested_set = set(self._output_order)
+        if requested_set != expected_set:
+            missing = sorted(expected_set - requested_set)
+            unknown = sorted(requested_set - expected_set)
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing={missing}")
+            if unknown:
+                parts.append(f"unknown={unknown}")
+            raise ValueError(
+                f"output_order does not match model outputs ({', '.join(parts)}; "
+                f"available={native_names})"
+            )
+
+        index_by_name = {name: idx for idx, name in enumerate(native_names)}
+        self._output_permutation = [index_by_name[name] for name in self._output_order]
+        self.output_details = {
+            name: self.output_details[name] for name in self._output_order
+        }
+
+    def _adapt_input(self, x: Any) -> Any:
+        if not isinstance(x, np.ndarray):
+            return x
+
+        if (
+            self._source_input_layout is not None
+            and self._target_input_layout is not None
+            and self._source_input_layout != self._target_input_layout
+        ):
+            transition = (self._source_input_layout, self._target_input_layout)
+            if x.ndim == 4:
+                if transition == ("NCHW", "NHWC"):
+                    x = np.transpose(x, (0, 2, 3, 1))
+                elif transition == ("NHWC", "NCHW"):
+                    x = np.transpose(x, (0, 3, 1, 2))
+            elif x.ndim == 3:
+                if transition == ("NCHW", "NHWC"):
+                    x = np.transpose(x, (1, 2, 0))
+                elif transition == ("NHWC", "NCHW"):
+                    x = np.transpose(x, (2, 0, 1))
+            else:
+                raise ValueError(
+                    f"Cannot transpose {self._source_input_layout} -> "
+                    f"{self._target_input_layout} for {x.ndim}D input "
+                    "(expected 3D or 4D)"
+                )
+
+        if not self.expects_batch_dim and x.ndim == 4 and x.shape[0] == 1:
+            x = x[0]
+
+        if not x.flags["C_CONTIGUOUS"]:
+            x = np.ascontiguousarray(x)
+
+        return x
+
+    def _adapt_outputs(self, outputs: Any) -> Any:
+        if self._output_permutation is None:
+            return outputs
+
+        if (
+            isinstance(outputs, (str, bytes))
+            or not isinstance(outputs, Sequence)
+            or len(outputs) != len(self._output_permutation)
+        ):
+            actual_len = (
+                len(outputs)
+                if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes))
+                else type(outputs).__name__
+            )
+            raise RuntimeError(
+                f"Expected {len(self._output_permutation)} outputs for output_order, "
+                f"got {actual_len}"
+            )
+
+        return [outputs[i] for i in self._output_permutation]
 
     @final
     def close(self) -> None:
@@ -62,6 +211,7 @@ class LoadCore(ABC):
             )
 
         self._release_resources()
+        self._output_permutation = None
         self._state = ModelState.CLOSED
 
     @final
@@ -72,7 +222,9 @@ class LoadCore(ABC):
             )
 
         x = self.processing.preprocess(x)
+        x = self._adapt_input(x)
         x = self._infer(x)
+        x = self._adapt_outputs(x)
         x = self.processing.postprocess(x)
         return x
 

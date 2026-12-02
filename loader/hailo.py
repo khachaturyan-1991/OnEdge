@@ -121,6 +121,9 @@ class LoadHailo(LoadCore):
     A single instance is not safe for concurrent run() calls.
     """
 
+    default_input_layout = "NHWC"
+    expects_batch_dim = False
+
     def __init__(
         self,
         config_path: str = "config.json",
@@ -276,8 +279,6 @@ class LoadHailo(LoadCore):
             raise RuntimeError("Hailo model is not configured")
 
         x = np.asarray(x, dtype=self._input_dtype)
-        if x.shape == (1, *self._input_shape):
-            x = x[0]
         if x.shape != self._input_shape:
             raise ValueError(
                 f"Hailo expects input shape {self._input_shape}, got {x.shape}. "
