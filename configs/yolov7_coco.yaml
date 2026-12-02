@@ -1,0 +1,33 @@
+run_name: yolov7_coco
+
+model:
+  path: models/yolov7.onnx
+  input_layout: NCHW
+
+processing:
+  name: yolov7
+  params:
+    image_size: [3, 640, 640]
+    score_threshold: 0.001
+    iou_threshold: 0.65
+
+dataset:
+  format: coco_detection
+  params:
+    images_dir: data/coco/val2017
+    annotations: data/coco/annotations/instances_val2017.json
+
+benchmark:
+  modes: [latency, soak, accuracy]
+  warmup_runs: 20
+  latency_runs: 100
+  soak_duration_s: 60.0
+  seed: 42
+
+telemetry:
+  enabled: true
+  source: auto
+  interval_ms: 500
+
+output:
+  dir: ./results

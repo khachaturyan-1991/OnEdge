@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from benchmark.config import BenchmarkConfig
 from benchmark.core import BenchmarkCore, SyntheticBenchmark
+from benchmark.tasks.detection_coco import DetectionCocoBenchmark
 
 _BENCHMARK_REGISTRY: dict[str, type[BenchmarkCore]] = {
     "synthetic": SyntheticBenchmark,
+    "coco_detection": DetectionCocoBenchmark,
 }
 
 
