@@ -1,11 +1,11 @@
+from __future__ import annotations
+
+from typing import Any, List, Sequence
+
 import cv2
 import numpy as np
-import torch
-from torchvision.ops import nms
-from typing import List
 
 from processing.processing_core import EmptyProcessing, ProcessingCore
-
 
 yolo_class_map = {
     0: "person",
@@ -87,364 +87,329 @@ yolo_class_map = {
     76: "scissors",
     77: "teddy bear",
     78: "hair drier",
-    79: "toothbrush"
+    79: "toothbrush",
+}
+
+_DEFAULT_YOLOV7_ANCHORS: dict[int, list[list[float]]] = {
+    8: [[12.0, 16.0], [19.0, 36.0], [40.0, 28.0]],
+    16: [[36.0, 75.0], [76.0, 55.0], [72.0, 146.0]],
+    32: [[142.0, 110.0], [192.0, 243.0], [459.0, 401.0]],
 }
 
 
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    """Numerically stable element-wise sigmoid."""
+    clipped = np.clip(x, -60.0, 60.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _nms_boxes(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    class_ids: np.ndarray | None,
+    iou_threshold: float,
+) -> np.ndarray:
+    """Pure-NumPy greedy NMS (class-aware when class_ids is provided)."""
+    if scores.size == 0:
+        return np.empty((0,), dtype=np.int64)
+
+    boxes_f = np.asarray(boxes, dtype=np.float32)
+    scores_f = np.asarray(scores, dtype=np.float32)
+
+    if class_ids is not None:
+        max_wh = max(float(np.max(boxes_f) - np.min(boxes_f)) + 1.0, 4096.0)
+        offsets = np.asarray(class_ids, dtype=np.float32)[:, None] * max_wh
+        boxes_f = boxes_f + offsets
+
+    x1 = boxes_f[:, 0]
+    y1 = boxes_f[:, 1]
+    x2 = boxes_f[:, 2]
+    y2 = boxes_f[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+
+    order = scores_f.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[rest] - inter
+        iou = np.where(union > 0.0, inter / union, 0.0)
+        order = rest[iou <= iou_threshold]
+
+    return np.asarray(keep, dtype=np.int64)
+
+
+def _parse_image_size(raw: Any) -> tuple[int, int]:
+    if raw is None:
+        return (640, 640)
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (2, 3):
+        raise ValueError(
+            f"Invalid image_size {raw!r}: expected [H, W] or [C, H, W]"
+        )
+    return (int(raw[-2]), int(raw[-1]))
+
+
 class YoloV7(ProcessingCore):
+    """Vendor-agnostic pure-NumPy YOLOv7 pre/postprocessing."""
 
-    def __init__(self, config: dict):
-        super().__init__()
+    def __init__(self, config: dict | None = None) -> None:
+        super().__init__(config)
+        cfg = config or {}
+        params = (
+            cfg["processing"]
+            if isinstance(cfg.get("processing"), dict)
+            else cfg
+        )
 
-        self.image_size = config["processing"]["image_size"][1:]  # (H, W)
-        self.score_th = config["processing"]["score_threshold"]
-        self.iou_th = config["processing"]["iou_threshold"]
-        self.num_classes = 80  # fixed by (…,85)
+        self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
+        self.score_threshold: float = float(params.get("score_threshold", 0.25))
+        self.iou_threshold: float = float(params.get("iou_threshold", 0.45))
+        self.num_classes: int = int(params.get("num_classes", 80))
+        self.letterbox: bool = bool(params.get("letterbox", True))
+        self.pad_value: int = int(params.get("pad_value", 114))
+        self.input_normalized_in_model: bool = bool(
+            params.get("input_normalized_in_model", False)
+        )
 
-        # MUST match training
-        self.anchors = {
-            8:  torch.tensor([[10,13], [16,30], [33,23]], dtype=torch.float32),
-            16: torch.tensor([[30,61], [62,45], [59,119]], dtype=torch.float32),
-            32: torch.tensor([[116,90], [156,198], [373,326]], dtype=torch.float32),
+        raw_anchors = params.get("anchors") or _DEFAULT_YOLOV7_ANCHORS
+        self.anchors: dict[int, np.ndarray] = {
+            int(stride): np.asarray(pairs, dtype=np.float32)
+            for stride, pairs in raw_anchors.items()
         }
+        self._last_meta: tuple[int, int, float, float, float | None] | None = None
 
     def preprocess(self, x: np.ndarray) -> np.ndarray:
+        orig_h, orig_w = x.shape[:2]
+        target_h, target_w = self.image_size
+
         img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
-        img = cv2.resize(img, self.image_size)
-        img = img.astype(np.float32) / 255.0
-        if img.shape[-1] == 3:
-            img = img.transpose(2, 0, 1)
-        return np.expand_dims(img, axis=0)
+        if self.letterbox:
+            scale = min(target_h / orig_h, target_w / orig_w)
+            new_w = int(round(orig_w * scale))
+            new_h = int(round(orig_h * scale))
+            if (orig_w, orig_h) != (new_w, new_h):
+                img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
-    def _decode_head(self, out: torch.Tensor, stride: int):
-        """
-        out: (1, 3, H, W, 85)
-        """
-        out = torch.from_numpy(out)
-        out = out[0]  # (3, H, W, 85)
-        A, H, W, _ = out.shape
-        anchors = self.anchors[stride].to(out.device)
+            pad_w = (target_w - new_w) / 2.0
+            pad_h = (target_h - new_h) / 2.0
+            top = int(round(pad_h - 0.1))
+            bottom = int(round(pad_h + 0.1))
+            left = int(round(pad_w - 0.1))
+            right = int(round(pad_w + 0.1))
+            img = cv2.copyMakeBorder(
+                img,
+                top,
+                bottom,
+                left,
+                right,
+                cv2.BORDER_CONSTANT,
+                value=(self.pad_value, self.pad_value, self.pad_value),
+            )
+            self._last_meta = (orig_h, orig_w, scale, float(left), float(top))
+        else:
+            img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            self._last_meta = (
+                orig_h,
+                orig_w,
+                target_w / orig_w,
+                target_h / orig_h,
+                None,
+            )
 
-        out = torch.sigmoid(out)
+        arr = img.astype(np.float32)
+        if not self.input_normalized_in_model:
+            arr /= 255.0
+        arr = np.transpose(arr, (2, 0, 1))
+        return np.ascontiguousarray(arr[None, ...])
 
-        # grid
-        yv, xv = torch.meshgrid(
-            torch.arange(H, device=out.device),
-            torch.arange(W, device=out.device),
-            indexing="ij"
+    def _normalize_head(self, head: Any) -> np.ndarray:
+        arr = np.asarray(head, dtype=np.float32)
+        A = 3
+        C = 5 + self.num_classes
+
+        if arr.ndim == 5:
+            if arr.shape[0] == 1 and arr.shape[1] == A and arr.shape[4] == C:
+                return arr[0]
+            if arr.shape[0] == 1 and arr.shape[1] == C and arr.shape[2] == A:
+                return np.transpose(arr[0], (1, 2, 3, 0))
+        elif arr.ndim == 4:
+            if arr.shape[0] == A and arr.shape[3] == C:
+                return arr
+            if arr.shape[0] == 1 and arr.shape[1] == A * C:
+                _, _, h, w = arr.shape
+                return arr[0].reshape(A, C, h, w).transpose(0, 2, 3, 1)
+            if arr.shape[0] == 1 and arr.shape[3] == A * C:
+                _, h, w, _ = arr.shape
+                return arr[0].reshape(h, w, A, C).transpose(2, 0, 1, 3)
+        elif arr.ndim == 3:
+            if arr.shape[0] == A * C:
+                _, h, w = arr.shape
+                return arr.reshape(A, C, h, w).transpose(0, 2, 3, 1)
+            if arr.shape[2] == A * C:
+                h, w, _ = arr.shape
+                return arr.reshape(h, w, A, C).transpose(2, 0, 1, 3)
+
+        raise ValueError(
+            f"Unsupported YOLOv7 head shape {arr.shape}; expected layout matching A={A}, C={C}"
         )
 
-        xv = xv.unsqueeze(0)
-        yv = yv.unsqueeze(0)
+    def _decode_head(
+        self, head: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        norm = self._normalize_head(head)
+        _, H, W, _ = norm.shape
+        target_h, _ = self.image_size
+        if H <= 0 or target_h % H != 0:
+            raise ValueError(
+                f"Cannot infer stride for head height {H} with image_size {self.image_size}"
+            )
+        stride = target_h // H
+        if stride not in self.anchors:
+            raise ValueError(
+                f"Inferred stride {stride} not found in configured anchors {sorted(self.anchors)}"
+            )
 
-        # split predictions
-        xy = out[..., 0:2]
-        wh = out[..., 2:4]
-        obj = out[..., 4]
-        cls = out[..., 5:]
+        anchors = self.anchors[stride]
+        probs = _sigmoid(norm)
 
-        # decode
-        cx = (xy[..., 0] + xv) * stride
-        cy = (xy[..., 1] + yv) * stride
+        grid_y, grid_x = np.meshgrid(
+            np.arange(H, dtype=np.float32),
+            np.arange(W, dtype=np.float32),
+            indexing="ij",
+        )
 
-        bw = anchors[:, 0].view(-1, 1, 1) * torch.exp(wh[..., 0])
-        bh = anchors[:, 1].view(-1, 1, 1) * torch.exp(wh[..., 1])
+        xy = probs[..., 0:2]
+        wh = probs[..., 2:4]
+        obj = probs[..., 4]
+        cls = probs[..., 5:]
 
-        x1 = cx - bw / 2
-        y1 = cy - bh / 2
-        x2 = cx + bw / 2
-        y2 = cy + bh / 2
+        cx = (xy[..., 0] * 2.0 - 0.5 + grid_x[None, ...]) * stride
+        cy = (xy[..., 1] * 2.0 - 0.5 + grid_y[None, ...]) * stride
+        bw = (wh[..., 0] * 2.0) ** 2 * anchors[:, 0, None, None]
+        bh = (wh[..., 1] * 2.0) ** 2 * anchors[:, 1, None, None]
 
-        boxes = torch.stack([x1, y1, x2, y2], dim=-1)
-        scores, classes = torch.max(cls, dim=-1)
-        scores = scores * obj
+        x1 = cx - bw * 0.5
+        y1 = cy - bh * 0.5
+        x2 = cx + bw * 0.5
+        y2 = cy + bh * 0.5
 
-        mask = scores > self.score_th
+        boxes = np.stack((x1, y1, x2, y2), axis=-1)
+        class_ids = np.argmax(cls, axis=-1)
+        scores = obj * np.max(cls, axis=-1)
+
+        mask = scores >= self.score_threshold
+        if not np.any(mask):
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
 
         return (
-            boxes[mask],
-            scores[mask],
-            classes[mask]
+            boxes[mask].astype(np.float32, copy=False),
+            scores[mask].astype(np.float32, copy=False),
+            class_ids[mask].astype(np.int64, copy=False),
         )
 
-    def postprocess(self, outputs: List[torch.Tensor]):
-        """
-        outputs:
-          [ (*),
-            (*),
-            (*) ]
-        """
+    def _rescale_boxes(self, boxes: np.ndarray) -> np.ndarray:
+        if self._last_meta is None or boxes.size == 0:
+            return boxes
+        orig_h, orig_w, scale_or_sx, pad_x_or_sy, pad_y = self._last_meta
+        out = boxes.copy()
+        if pad_y is not None:
+            out[:, [0, 2]] = (out[:, [0, 2]] - pad_x_or_sy) / scale_or_sx
+            out[:, [1, 3]] = (out[:, [1, 3]] - pad_y) / scale_or_sx
+        else:
+            out[:, [0, 2]] /= scale_or_sx
+            out[:, [1, 3]] /= pad_x_or_sy
+        out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0.0, float(orig_w))
+        out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0.0, float(orig_h))
+        return out
 
-        if len(outputs) < 3:
-            outputs = self.split_yolov7_heads(outputs[0])
+    def postprocess(
+        self, outputs: Sequence[np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if len(outputs) == 1 and np.asarray(outputs[0]).ndim == 1:
+            outputs = self.split_yolov7_heads(np.asarray(outputs[0]))
 
-        all_boxes = []
-        all_scores = []
-        all_classes = []
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
+        all_classes: list[np.ndarray] = []
 
-        for out, stride in zip(outputs, [8, 16, 32]):
-            out = self.reshape_head(out, stride)
-            b, s, c = self._decode_head(out, stride)
-            all_boxes.append(b)
-            all_scores.append(s)
-            all_classes.append(c)
+        for head in outputs:
+            b, s, c = self._decode_head(head)
+            if s.size > 0:
+                all_boxes.append(b)
+                all_scores.append(s)
+                all_classes.append(c)
 
         if not all_boxes:
-            return np.array([]), np.array([]), np.array([])
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
 
-        boxes = torch.cat(all_boxes, dim=0)
-        scores = torch.cat(all_scores, dim=0)
-        classes = torch.cat(all_classes, dim=0)
+        boxes = np.concatenate(all_boxes, axis=0)
+        scores = np.concatenate(all_scores, axis=0)
+        class_ids = np.concatenate(all_classes, axis=0)
 
-        keep = nms(boxes, scores, self.iou_th)
+        keep = _nms_boxes(boxes, scores, class_ids, self.iou_threshold)
+        boxes = self._rescale_boxes(boxes[keep]).astype(np.float32, copy=False)
+        scores = scores[keep].astype(np.float32, copy=False)
+        class_ids = class_ids[keep].astype(np.int64, copy=False)
+        return boxes, scores, class_ids
 
-        return (
-            boxes[keep].cpu().numpy(),
-            scores[keep].cpu().numpy(),
-            classes[keep].cpu().numpy()
-        )
-
-    @staticmethod
-    def reshape_head(flat, stride, num_classes=80):
-        A = 3
-        H = W = 640 // stride
-        C = num_classes
-        expected = A * H * W * (5 + C)
-
-        return flat.reshape(1, 85, 3, H, W).transpose(0, 2, 3, 4, 1)
-
-    def draw(self, img, boxes, scores, classes, color=(0,255,0), save_to: str = "torm.png"):
-        h, w = img.shape[:2]
-        sx = w / self.image_size[0]
-        sy = h / self.image_size[1]
-
+    def draw(
+        self,
+        img: np.ndarray,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        classes: np.ndarray,
+        color: tuple[int, int, int] = (0, 255, 0),
+        save_to: str = "torm.png",
+    ) -> None:
         for (x1, y1, x2, y2), sc, cl in zip(boxes, scores, classes):
-            x1 = int(x1 * sx)
-            y1 = int(y1 * sy)
-            x2 = int(x2 * sx)
-            y2 = int(y2 * sy)
-            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            cl = yolo_class_map[int(cl)]
-            cv2.putText(img, f"{cl} {sc:.2f}",
-                        (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.6, color, 2)
+            cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
+            label = yolo_class_map.get(int(cl), str(int(cl)))
+            cv2.putText(
+                img,
+                f"{label} {sc:.2f}",
+                (int(x1), max(0, int(y1) - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+            )
         cv2.imwrite(save_to, img)
 
     @staticmethod
-    def split_yolov7_heads(flat_output):
-        """
-        flat_output: np.ndarray with shape (2142000,)
-        returns: list of 3 tensors with shapes
-                [(1, 3, 80, 80, 85),
-                (1, 3, 40, 40, 85),
-                (1, 3, 20, 20, 85)]
-        """
-        assert flat_output.ndim == 1
-        assert flat_output.size == 2142000
-
+    def split_yolov7_heads(flat_output: np.ndarray) -> list[np.ndarray]:
+        """Split concatenated 1D YOLOv7 output into 3 head tensors."""
         shapes = [
             (1, 3, 80, 80, 85),
             (1, 3, 40, 40, 85),
             (1, 3, 20, 20, 85),
         ]
-
-        outputs = []
+        outputs: list[np.ndarray] = []
         offset = 0
-
         for shape in shapes:
-            size = np.prod(shape)
-            head = flat_output[offset:offset + size]
-            outputs.append(head.reshape(shape))
+            size = int(np.prod(shape))
+            outputs.append(flat_output[offset : offset + size].reshape(shape))
             offset += size
-
-        return outputs
-        
-
-class YoloV7_ONNX(ProcessingCore):
-
-    def __init__(self, config: dict):
-        super().__init__()
-
-        self.image_size = config["processing"]["image_size"][1:]  # (H, W)
-        self.score_th = config["processing"]["score_threshold"]
-        self.iou_th = config["processing"]["iou_threshold"]
-        self.num_classes = 80  # fixed by (…,85)
-
-        # MUST match training
-        self.anchors = {
-            8:  torch.tensor([[10,13], [16,30], [33,23]], dtype=torch.float32),
-            16: torch.tensor([[30,61], [62,45], [59,119]], dtype=torch.float32),
-            32: torch.tensor([[116,90], [156,198], [373,326]], dtype=torch.float32),
-        }
-
-    def preprocess(self, x: np.ndarray) -> np.ndarray:
-        img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
-        img = cv2.resize(img, self.image_size)
-        img = img.astype(np.float32) / 255.0
-        if img.shape[-1] == 3:
-            img = img.transpose(2, 0, 1)
-        return np.expand_dims(img, axis=0)
-
-    def _decode_head(self, out: torch.Tensor, stride: int):
-        """
-        out: (1, 3, H, W, 85)
-        """
-
-        out = torch.from_numpy(out)
-        out = out[0]  # (3, H, W, 85)
-        A, H, W, _ = out.shape
-        anchors = self.anchors[stride].to(out.device)
-
-        out = torch.sigmoid(out)
-
-        # grid
-        yv, xv = torch.meshgrid(
-            torch.arange(H, device=out.device),
-            torch.arange(W, device=out.device),
-            indexing="ij"
-        )
-
-        xv = xv.unsqueeze(0)
-        yv = yv.unsqueeze(0)
-
-        # split predictions
-        xy = out[..., 0:2]
-        wh = out[..., 2:4]
-        obj = out[..., 4]
-        cls = out[..., 5:]
-
-        # decode
-        cx = (xy[..., 0] + xv) * stride
-        cy = (xy[..., 1] + yv) * stride
-
-        bw = anchors[:, 0].view(-1, 1, 1) * torch.exp(wh[..., 0])
-        bh = anchors[:, 1].view(-1, 1, 1) * torch.exp(wh[..., 1])
-
-        x1 = cx - bw / 2
-        y1 = cy - bh / 2
-        x2 = cx + bw / 2
-        y2 = cy + bh / 2
-
-        boxes = torch.stack([x1, y1, x2, y2], dim=-1)
-        scores, classes = torch.max(cls, dim=-1)
-        scores = scores * obj
-
-        mask = scores > self.score_th
-
-        return (
-            boxes[mask],
-            scores[mask],
-            classes[mask]
-        )
-
-    def postprocess(self, outputs: List[torch.Tensor]):
-        """
-        outputs:
-          [ (1,3,80,80,85),
-            (1,3,40,40,85),
-            (1,3,20,20,85) ]
-        """
-
-        all_boxes = []
-        all_scores = []
-        all_classes = []
-
-        # outputs = self.split_yolov7_flat(outputs[0])
-        for out, stride in zip(outputs, [8, 16, 32]):
-            # out = self.reshape_head(out, stride)
-            b, s, c = self._decode_head(out, stride)
-            all_boxes.append(b)
-            all_scores.append(s)
-            all_classes.append(c)
-
-        if not all_boxes:
-            return np.array([]), np.array([]), np.array([])
-
-        boxes = torch.cat(all_boxes, dim=0)
-        scores = torch.cat(all_scores, dim=0)
-        classes = torch.cat(all_classes, dim=0)
-
-        keep = nms(boxes, scores, self.iou_th)
-
-        return (
-            boxes[keep].cpu().numpy(),
-            scores[keep].cpu().numpy(),
-            classes[keep].cpu().numpy()
-        )
-
-    def draw(self, img, boxes, scores, classes, color=(0,255,0), save_to: str = "torm.png"):
-        h, w = img.shape[:2]
-        sx = w / self.image_size[0]
-        sy = h / self.image_size[1]
-
-        for (x1, y1, x2, y2), sc, cl in zip(boxes, scores, classes):
-            x1 = int(x1 * sx)
-            y1 = int(y1 * sy)
-            x2 = int(x2 * sx)
-            y2 = int(y2 * sy)
-            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            cl = yolo_class_map[int(cl)]
-            cv2.putText(img, f"{cl} {sc:.2f}",
-                        (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.6, color, 2)
-        cv2.imwrite(save_to, img)
-
-    @staticmethod
-    def split_yolov7_heads(flat_output):
-        """
-        flat_output: np.ndarray with shape (2142000,)
-        returns: list of 3 tensors with shapes
-                [(1, 3, 80, 80, 85),
-                (1, 3, 40, 40, 85),
-                (1, 3, 20, 20, 85)]
-        """
-        assert flat_output.ndim == 1
-        assert flat_output.size == 2142000
-
-        shapes = [
-            (1, 3, 80, 80, 85),
-            (1, 3, 40, 40, 85),
-            (1, 3, 20, 20, 85),
-        ]
-
-        outputs = []
-        offset = 0
-
-        for shape in shapes:
-            size = np.prod(shape)
-            head = flat_output[offset:offset + size]
-            outputs.append(head.reshape(shape))
-            offset += size
-
         return outputs
 
-    @staticmethod
-    def reshape_head(flat, stride, num_classes=80):
-        A = 3
-        H = W = 640 // stride
-        C = num_classes
-        expected = A * H * W * (5 + C)
 
-        return flat.reshape(1, 85, 3, H, W).transpose(0, 2, 3, 4, 1)
-
-    @staticmethod
-    def split_yolov7_flat(output):
-        assert output.ndim == 1
-        assert output.size == 2142000
-
-        sizes = [
-            3 * 80 * 80 * 85,
-            3 * 40 * 40 * 85,
-            3 * 20 * 20 * 85,
-        ]
-
-        outputs = []
-        offset = 0
-        for size in sizes:
-            outputs.append(output[offset:offset + size])
-            offset += size
-
-        return outputs
+YoloV7_ONNX = YoloV7
 
 
 class YoloV8(ProcessingCore):
@@ -474,18 +439,15 @@ class YoloV8(ProcessingCore):
         if len(scores) == 0:
             return boxes, scores, classes
 
-        t_boxes = torch.tensor(boxes)
-        t_scores = torch.tensor(scores)
+        keep = _nms_boxes(boxes, scores, classes, self.iou_th)
 
-        keep = nms(t_boxes, t_scores, self.iou_th)
-
-        boxes_k   = np.asarray(boxes[keep]).reshape(-1, 4)
-        scores_k  = np.asarray(scores[keep]).reshape(-1)
+        boxes_k = np.asarray(boxes[keep]).reshape(-1, 4)
+        scores_k = np.asarray(scores[keep]).reshape(-1)
         classes_k = np.asarray(classes[keep]).reshape(-1)
 
         return boxes_k, scores_k, classes_k
 
-    def draw(self, img, boxes, scores, classes, color=(0,255,0), save_to: str = "torm.png"):
+    def draw(self, img, boxes, scores, classes, color=(0, 255, 0), save_to: str = "torm.png"):
         h, w = img.shape[:2]
         sx = w / self.image_size[0]
         sy = h / self.image_size[1]
@@ -535,7 +497,7 @@ class YoloV8Pose(EmptyProcessing):
         keypoints = selected[:, 5:].reshape(-1, 2, 2)
 
         if scores.size:
-            keep = nms(torch.from_numpy(boxes), torch.from_numpy(scores), self.iou_th).numpy()
+            keep = _nms_boxes(boxes, scores, None, self.iou_th)
             boxes, scores, keypoints = boxes[keep], scores[keep], keypoints[keep]
 
         classes = np.zeros(scores.size, dtype=np.int64)
