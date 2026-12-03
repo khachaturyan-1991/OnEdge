@@ -78,6 +78,7 @@ class TestBenchmarkConfig(unittest.TestCase):
         self.assertEqual(cfg.benchmark.latency_runs, 10)
         self.assertEqual(cfg.benchmark.soak_duration_s, 1.5)
         self.assertEqual(cfg.benchmark.seed, 7)
+        self.assertTrue(cfg.benchmark.show_progress)
         self.assertEqual(cfg.telemetry.interval_ms, 250)
         self.assertEqual(cfg.output.dir, "./out_results")
 
@@ -128,6 +129,12 @@ class TestBenchmarkConfig(unittest.TestCase):
         self.assertEqual(cfg.benchmark.modes, ["latency", "soak"])
         self.assertEqual(cfg.output.dir, str(self.tmp_path / "custom_out"))
 
+        cfg_no_prog = load_benchmark_config(
+            json_path,
+            overrides={"show_progress": False},
+        )
+        self.assertFalse(cfg_no_prog.benchmark.show_progress)
+
     def test_validation_errors(self) -> None:
         invalid_payloads = [
             {},  # missing model.path
@@ -139,6 +146,7 @@ class TestBenchmarkConfig(unittest.TestCase):
             {"model": {"path": "m.onnx"}, "benchmark": {"modes": ["soak"], "soak_duration_s": 0}},
             {"model": {"path": "m.onnx"}, "telemetry": {"interval_ms": 0}},
             {"model": {"path": "m.onnx"}, "telemetry": {"enabled": "yes"}},
+            {"model": {"path": "m.onnx"}, "benchmark": {"show_progress": "no"}},
         ]
         for payload in invalid_payloads:
             with self.subTest(payload=payload):

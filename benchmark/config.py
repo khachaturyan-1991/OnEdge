@@ -45,6 +45,7 @@ class BenchmarkSettings:
     latency_runs: int = 100
     soak_duration_s: float = 60.0
     seed: int = 42
+    show_progress: bool = True
 
 
 @dataclass(frozen=True)
@@ -378,6 +379,15 @@ def load_benchmark_config(
         raw_bench.get("soak_duration_s", 60.0), "benchmark.soak_duration_s"
     )
     seed = _require_int(raw_bench.get("seed", 42), "benchmark.seed")
+    show_progress = (
+        overrides["show_progress"]
+        if overrides.get("show_progress") is not None
+        else raw_bench.get("show_progress", True)
+    )
+    if not isinstance(show_progress, bool):
+        raise ValueError(
+            f"benchmark.show_progress must be bool, got {show_progress!r}"
+        )
 
     if warmup_runs < 0:
         raise ValueError(f"benchmark.warmup_runs must be >= 0, got {warmup_runs}")
@@ -400,6 +410,7 @@ def load_benchmark_config(
         latency_runs=latency_runs,
         soak_duration_s=soak_duration_s,
         seed=seed,
+        show_progress=show_progress,
     )
 
     raw_tel = dict(raw.get("telemetry") or {})

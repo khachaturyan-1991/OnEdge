@@ -18,6 +18,7 @@ import numpy as np
 from typing_extensions import Self, final
 
 from benchmark.config import BenchmarkConfig
+from benchmark.progress import progress_iter
 from benchmark.report import (
     BenchmarkReport,
     LatencyMetrics,
@@ -216,7 +217,13 @@ class BenchmarkCore(ABC):
     @final
     def _run_warmup(self, sample: Any) -> None:
         assert self.model is not None
-        for _ in range(self.config.benchmark.warmup_runs):
+        for _ in progress_iter(
+            range(self.config.benchmark.warmup_runs),
+            desc="Warmup",
+            unit="iter",
+            disable=not self.config.benchmark.show_progress,
+            leave=False,
+        ):
             self.model.run(sample)
 
     @final
@@ -228,7 +235,12 @@ class BenchmarkCore(ABC):
         infers: list[float] = []
         postprocesses: list[float] = []
 
-        for _ in range(runs):
+        for _ in progress_iter(
+            range(runs),
+            desc="Latency",
+            unit="iter",
+            disable=not self.config.benchmark.show_progress,
+        ):
             result = self.model.run_with_details(sample)
             timings = result.timings
             totals.append(float(timings["total_ms"]))
@@ -268,8 +280,17 @@ class BenchmarkCore(ABC):
             self.telemetry.start()
             self._telemetry_running = True
 
+        soak_total = round(duration_s, 1)
+        pbar = progress_iter(
+            total=soak_total,
+            desc="Soak",
+            unit="s",
+            disable=not self.config.benchmark.show_progress,
+        )
         start = time.perf_counter()
         next_sample_at = start
+        last_pbar_t = start
+        reported_s = 0.0
         try:
             while True:
                 now = time.perf_counter()
@@ -286,7 +307,18 @@ class BenchmarkCore(ABC):
                     if reading is not None:
                         samples.append(reading)
                     next_sample_at = done + interval_s
+                if done - last_pbar_t >= 0.25:
+                    target_s = min(soak_total, round(done - start, 2))
+                    delta = max(0.0, target_s - reported_s)
+                    if delta > 0.0:
+                        pbar.update(delta)
+                        reported_s += delta
+                    last_pbar_t = done
         finally:
+            remaining = max(0.0, soak_total - reported_s)
+            if remaining > 0.0:
+                pbar.update(remaining)
+            pbar.close()
             if self.telemetry is not None and self._telemetry_running:
                 stopped_samples = self.telemetry.stop()
                 self._telemetry_running = False

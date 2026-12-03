@@ -381,12 +381,57 @@ class TestDetectionCocoBenchmark(unittest.TestCase):
 
         # Missing annotations
         cfg_missing_ann = self._make_config(annotations=str(self.tmp_path / "no_such.json"))
-        with patch(
-            "benchmark.core.load_model",
-            side_effect=lambda p, processing=None: _MockDetectorModel(p, processing=processing),
-        ):
-            with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError):
+            with patch(
+                "benchmark.core.load_model",
+                side_effect=lambda p, processing=None: _MockDetectorModel(p, processing=processing),
+            ):
                 DetectionCocoBenchmark(cfg_missing_ann).run()
+
+    def test_show_progress_toggle_on_coco_eval(self) -> None:
+        recorded_calls: list[dict[str, Any]] = []
+
+        class _FakeTqdm:
+            def __init__(self, iterable: Any = None, **kwargs: Any) -> None:
+                self._iterable = iterable
+                recorded_calls.append(kwargs)
+
+            def __iter__(self) -> Any:
+                return iter(self._iterable or ())
+
+        fake_tqdm_mod = types.ModuleType("tqdm")
+        fake_tqdm_mod.tqdm = _FakeTqdm  # type: ignore[attr-defined]
+
+        for show_progress in (True, False):
+            cfg = self._make_config(modes=["accuracy"])
+            cfg = BenchmarkConfig(
+                run_name=cfg.run_name,
+                model=cfg.model,
+                processing=cfg.processing,
+                dataset=cfg.dataset,
+                benchmark=BenchmarkSettings(
+                    modes=["accuracy"],
+                    warmup_runs=0,
+                    latency_runs=1,
+                    soak_duration_s=0.01,
+                    show_progress=show_progress,
+                ),
+                telemetry=cfg.telemetry,
+                output=cfg.output,
+            )
+            with (
+                patch.dict(sys.modules, {"tqdm": fake_tqdm_mod}),
+                patch(
+                    "benchmark.core.load_model",
+                    side_effect=lambda p, processing=None: _MockDetectorModel(p, processing=processing),
+                ),
+            ):
+                DetectionCocoBenchmark(cfg).run()
+
+        self.assertEqual(
+            [(c["desc"], c["unit"], c["disable"]) for c in recorded_calls],
+            [("COCO eval", "img", False), ("COCO eval", "img", True)],
+        )
 
 
 if __name__ == "__main__":

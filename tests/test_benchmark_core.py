@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import types
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -366,6 +367,65 @@ class TestBenchmarkCore(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         reports = list((self.tmp_path / "cli_results").glob("*/report.json"))
         self.assertEqual(len(reports), 1)
+
+    def test_no_progress_cli_flag_and_progress_toggle(self) -> None:
+        recorded_calls: list[dict[str, Any]] = []
+
+        class _FakeTqdm:
+            def __init__(self, iterable: Any = None, **kwargs: Any) -> None:
+                self._iterable = iterable
+                recorded_calls.append(kwargs)
+
+            def __iter__(self) -> Any:
+                return iter(self._iterable or ())
+
+            def update(self, n: float = 1) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        fake_tqdm_mod = types.ModuleType("tqdm")
+        fake_tqdm_mod.tqdm = _FakeTqdm  # type: ignore[attr-defined]
+
+        yaml_path = self.tmp_path / "prog_bench.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "run_name: prog_smoke",
+                    f"model:\n  path: {self.tmp_path / 'dummy.onnx'}",
+                    "benchmark:",
+                    "  modes: [latency, soak]",
+                    "  warmup_runs: 1",
+                    "  latency_runs: 2",
+                    "  soak_duration_s: 0.02",
+                    f"output:\n  dir: {self.tmp_path / 'prog_results'}",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            patch.dict(sys.modules, {"tqdm": fake_tqdm_mod}),
+            patch(
+                "benchmark.core.load_model",
+                side_effect=lambda p, processing=None: _DummyLoadModel(p, processing=processing),
+            ),
+        ):
+            # Default show_progress=True -> disable=False
+            cli_main.main(["--config", str(yaml_path)])
+            self.assertEqual(
+                [(c["desc"], c["disable"]) for c in recorded_calls],
+                [("Warmup", False), ("Latency", False), ("Soak", False)],
+            )
+
+            recorded_calls.clear()
+            # --no-progress -> disable=True
+            cli_main.main(["--config", str(yaml_path), "--no-progress"])
+            self.assertEqual(
+                [(c["desc"], c["disable"]) for c in recorded_calls],
+                [("Warmup", True), ("Latency", True), ("Soak", True)],
+            )
 
 
 if __name__ == "__main__":

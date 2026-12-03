@@ -39,6 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for output.dir.",
     )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable tqdm progress bars.",
+    )
     return parser
 
 
@@ -63,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides["modes"] = _parse_modes_arg(args.modes)
     if args.output_dir is not None:
         overrides["output_dir"] = args.output_dir
+    if args.no_progress:
+        overrides["show_progress"] = False
 
     config = load_benchmark_config(args.config, overrides=overrides)
     runner = create_benchmark(config)

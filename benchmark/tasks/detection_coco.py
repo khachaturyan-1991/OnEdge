@@ -5,6 +5,7 @@ from typing import Any
 
 from benchmark.config import BenchmarkConfig
 from benchmark.core import BenchmarkCore
+from benchmark.progress import progress_iter
 
 
 def _import_cv2() -> Any:
@@ -118,7 +119,12 @@ class DetectionCocoBenchmark(BenchmarkCore):
         cv2 = _import_cv2()
         results: list[dict[str, Any]] = []
 
-        for img_id in self._img_ids:
+        for img_id in progress_iter(
+            self._img_ids,
+            desc="COCO eval",
+            unit="img",
+            disable=not self.config.benchmark.show_progress,
+        ):
             file_name = self._coco_gt.loadImgs(img_id)[0]["file_name"]
             img_path = self._images_dir / file_name
             img = cv2.imread(str(img_path))
