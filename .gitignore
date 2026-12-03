@@ -13,3 +13,5 @@ results/
 
 .agents/
 skills-lock.json
+onedge/
+.venv/
