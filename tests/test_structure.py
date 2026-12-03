@@ -48,7 +48,7 @@ class TestOnEdgeStructure(unittest.TestCase):
 
             bad_cfg = Path(tmp) / "bad.json"
             bad_cfg.write_text(
-                json.dumps({"model_path": "model.tflite"}),
+                json.dumps({"model_path": "model.unknown"}),
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):

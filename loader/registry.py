@@ -14,6 +14,7 @@ _LOADER_IMPORTS: dict[str, tuple[str, str]] = {
     "so": ("loader.backends.qualcomm", "LoadQCOM"),
     "hef": ("loader.backends.hailo", "LoadHailo"),
     "dxnn": ("loader.backends.deepx", "LoadDeepX"),
+    "tflite": ("loader.backends.tflite", "LoadTflite"),
 }
 
 _BACKEND_IMPORTS: dict[str, tuple[str, str]] = {
@@ -22,6 +23,7 @@ _BACKEND_IMPORTS: dict[str, tuple[str, str]] = {
     "qcom": ("loader.backends.qualcomm", "LoadQCOM"),
     "hailo": ("loader.backends.hailo", "LoadHailo"),
     "deepx": ("loader.backends.deepx", "LoadDeepX"),
+    "tflite": ("loader.backends.tflite", "LoadTflite"),
 }
 
 
