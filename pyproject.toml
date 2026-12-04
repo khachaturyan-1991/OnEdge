@@ -43,7 +43,13 @@ vision = [
     "torchvision>=0.16",
 ]
 
-# Convenience extra for all PyPI-installable optional dependencies
+# Local workstation Web UI (host PC only; excluded from `all` so edge boards stay lightweight)
+ui = [
+    "nicegui>=2.0",
+    "paramiko>=3.4",
+]
+
+# Convenience extra for all PyPI-installable edge/benchmark dependencies
 all = [
     "onnxruntime>=1.17",
     "ai-edge-litert>=1.0",
@@ -58,4 +64,7 @@ all = [
 onedge = "main:main"
 
 [tool.setuptools.packages.find]
-include = ["loader*", "processing*", "telemetry*", "benchmark*"]
+include = ["loader*", "processing*", "telemetry*", "benchmark*", "ui*"]
+
+[tool.setuptools.package-data]
+ui = ["*.css"]

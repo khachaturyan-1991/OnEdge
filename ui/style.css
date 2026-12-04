@@ -1,0 +1,487 @@
+/* ============================================================
+   OnEdge — Modern Dark Tactile Component Styles
+   Mirrors ToEdge's companion design language.
+   ============================================================ */
+
+html {
+    font-size: 100%;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-family);
+    background-color: var(--surface-base);
+    color: var(--text-primary);
+    transition: background-color var(--transition-base), color var(--transition-base);
+    -webkit-font-smoothing: antialiased;
+}
+
+div, header, main, section, nav, form, label, input, button, textarea, a, span, h1, h2 {
+    box-sizing: border-box;
+}
+
+/* ── Accessible Focus Rings (:focus-visible) ───────────────── */
+:where(a:any-link, button, input, select, textarea, [tabindex]:not([tabindex="-1"]), .q-btn):focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color) !important;
+    outline-offset: var(--focus-ring-offset) !important;
+}
+
+/* ── Top Bar / Header (matches ToEdge .toedge-header) ──────── */
+.onedge-header {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 32px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-card);
+    box-shadow: var(--shadow-sm);
+    transition: background-color var(--transition-base),
+                border-color var(--transition-base),
+                box-shadow var(--transition-base);
+}
+
+.onedge-brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.onedge-logo {
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+    color: var(--text-primary);
+    text-decoration: none;
+}
+
+.onedge-logo span {
+    color: var(--accent);
+}
+
+.onedge-companion-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-field-readonly);
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    font-weight: 500;
+}
+
+.onedge-header-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-inline-start: auto;
+}
+
+/* ── Page Container & Headings ─────────────────────────────── */
+.page-container {
+    width: 100%;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 32px 24px 64px;
+    animation: fadeInUp 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.page-title {
+    margin: 0 0 8px 0;
+    font-size: 1.75rem;
+    font-weight: 700;
+    line-height: 1.25;
+    color: var(--text-primary);
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+}
+
+.page-subtitle {
+    margin: 0 0 24px 0;
+    font-size: 1rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
+/* ── Elevated Tactile Cards ────────────────────────────────── */
+.tactile-card {
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    padding: 24px 28px;
+    margin-bottom: 20px;
+    box-shadow: var(--shadow-sm);
+    transition: background-color var(--transition-base),
+                border-color var(--transition-base),
+                box-shadow var(--transition-base);
+}
+
+.tactile-card:hover {
+    border-color: var(--border-hover);
+    box-shadow: var(--shadow-md);
+}
+
+.card-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+.config-section-title {
+    margin: 0;
+    font-size: 0.80rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.config-section-title .material-icons {
+    font-size: 1.15rem;
+    color: var(--accent);
+}
+
+/* ── Form Grid & Labels ────────────────────────────────────── */
+.connection-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) 128px minmax(0, 1.2fr);
+    gap: 16px;
+    margin-bottom: 16px;
+}
+
+.connection-grid--secondary {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+
+@media (max-width: 760px) {
+    .onedge-header {
+        padding: 12px 16px;
+    }
+
+    .onedge-companion-tag {
+        display: none;
+    }
+
+    .page-container {
+        padding: 24px 16px 48px;
+    }
+
+    .tactile-card {
+        padding: 20px 16px;
+    }
+
+    .connection-grid,
+    .connection-grid--secondary {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.field-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.field-label {
+    font-size: 0.84rem;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--text-primary);
+}
+
+.field-hint {
+    font-size: 0.76rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
+
+.connection-actions-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.connection-feedback {
+    font-size: 0.84rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    min-width: 0;
+    flex: 1;
+    word-break: break-word;
+}
+
+.connection-feedback.error {
+    color: var(--status-negative);
+}
+
+.connection-feedback.positive {
+    color: var(--status-positive);
+}
+
+/* ── Command Bar & Terminal Console ────────────────────────── */
+.command-bar-row {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+}
+
+.command-input-wrap {
+    flex: 1 1 360px;
+    min-width: 0;
+}
+
+.command-input-wrap .q-field__native {
+    font-family: var(--font-mono) !important;
+    font-size: 0.88rem !important;
+}
+
+.command-prompt-prefix {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--accent);
+    padding-inline-end: 4px;
+    user-select: none;
+}
+
+.command-buttons-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.console-meta-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.cwd-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-field-readonly);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 500;
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.terminal-log-textarea.q-field--outlined .q-field__control {
+    background: var(--surface-console) !important;
+    border-radius: var(--radius-input) !important;
+    box-shadow: var(--highlight-field-inner) !important;
+    padding: 4px 8px !important;
+}
+
+.terminal-log-textarea textarea {
+    font-family: var(--font-mono) !important;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.82rem !important;
+    line-height: 1.5 !important;
+    min-height: 360px !important;
+    max-height: 58vh !important;
+    overflow-y: auto !important;
+    color: var(--text-primary) !important;
+    resize: vertical !important;
+}
+
+/* ── Tactile Recessed Form Fields (Quasar QField / QInput) ─── */
+.q-field--outlined .q-field__control {
+    background: var(--surface-field) !important;
+    border-radius: var(--radius-input) !important;
+    box-shadow: var(--highlight-field-inner) !important;
+    transition: background-color var(--transition-base),
+                border-color var(--transition-base),
+                box-shadow var(--transition-base) !important;
+}
+
+.q-field--outlined .q-field__control::before {
+    border: 1px solid var(--border-subtle) !important;
+    border-radius: var(--radius-input) !important;
+    transition: border-color var(--transition-base) !important;
+}
+
+.q-field--outlined:hover:not(.q-field--disabled) .q-field__control::before {
+    border-color: var(--border-hover) !important;
+}
+
+.q-field--outlined.q-field--focused .q-field__control {
+    background: var(--surface-field-focus) !important;
+}
+
+.q-field--outlined.q-field--focused .q-field__control::after {
+    border-width: 1px !important;
+    border-color: var(--border-focus) !important;
+    border-radius: var(--radius-input) !important;
+}
+
+.q-field--outlined.q-field--readonly .q-field__control {
+    background: var(--surface-console) !important;
+}
+
+.q-field__native,
+.q-field__prefix,
+.q-field__suffix,
+.q-field__input,
+.q-field__append {
+    color: var(--text-primary) !important;
+}
+
+/* ── Pill / Rounded Tactile Buttons (matches ToEdge .q-btn) ── */
+.q-btn:not(.q-btn--round) {
+    border-radius: var(--radius-pill) !important;
+    padding-inline: 20px !important;
+    min-height: 40px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.01em !important;
+    text-transform: none !important;
+    border: 1px solid var(--border-subtle) !important;
+    box-shadow: var(--shadow-sm) !important;
+    touch-action: manipulation;
+    transition: background-color var(--transition-base),
+                border-color var(--transition-base),
+                box-shadow var(--transition-base),
+                transform var(--transition-base) !important;
+}
+
+.q-btn:hover:not(:disabled) {
+    border-color: var(--border-hover) !important;
+    box-shadow: var(--shadow-md) !important;
+    transform: translateY(-1px);
+}
+
+.q-btn:disabled {
+    opacity: 0.5 !important;
+    cursor: not-allowed !important;
+}
+
+.q-btn--outline {
+    background: var(--surface-field) !important;
+    color: var(--text-primary) !important;
+}
+
+.q-btn--outline:hover:not(:disabled) {
+    background: var(--surface-field-focus) !important;
+}
+
+/* ── Status Pills (matches ToEdge .save-indicator) ─────────── */
+.save-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-field-readonly);
+    color: var(--text-secondary);
+    font-size: 0.78rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    box-shadow: var(--highlight-inner);
+    transition: background-color var(--transition-base),
+                color var(--transition-base),
+                border-color var(--transition-base);
+}
+
+.save-indicator.saved {
+    background: var(--status-positive-bg);
+    color: var(--status-positive);
+    border-color: rgba(52, 211, 153, 0.28);
+}
+
+.save-indicator.saving {
+    background: var(--accent-subtle);
+    color: var(--accent);
+    border-color: rgba(107, 138, 255, 0.32);
+}
+
+.save-indicator.warning {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+    border-color: rgba(251, 191, 36, 0.34);
+}
+
+.save-indicator.missing {
+    background: var(--status-negative-bg);
+    color: var(--status-negative);
+    border-color: rgba(248, 113, 113, 0.28);
+}
+
+/* ── Theme Toggle Button (40x40px accessible touch target) ─── */
+.theme-toggle {
+    background: var(--surface-field) !important;
+    border: 1px solid var(--border-subtle) !important;
+    border-radius: var(--radius-pill) !important;
+    padding: 8px;
+    cursor: pointer;
+    color: var(--text-primary) !important;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: var(--shadow-sm);
+    touch-action: manipulation;
+    transition: background-color var(--transition-base),
+                border-color var(--transition-base),
+                color var(--transition-base),
+                transform var(--transition-base);
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.theme-toggle:hover:not(:disabled) {
+    background: var(--surface-field-focus) !important;
+    border-color: var(--border-hover) !important;
+    color: var(--accent) !important;
+}
+
+/* ── NiceGUI Layout Reset ──────────────────────────────────── */
+.nicegui-content {
+    padding: 0 !important;
+}
+
+@keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(12px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html,
+    body,
+    .page-container,
+    .tactile-card,
+    .onedge-header,
+    .q-btn,
+    .q-field--outlined .q-field__control,
+    .q-field--outlined .q-field__control::before,
+    .save-indicator,
+    .theme-toggle {
+        animation: none !important;
+        transition: none !important;
+    }
+}

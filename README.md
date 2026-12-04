@@ -44,7 +44,10 @@ pip install -e ".[detection]"
 # Classification pre/post-processing (OpenCV + PyTorch + torchvision)
 pip install -e ".[classification]"
 
-# Install all PyPI-available optional dependencies
+# Local workstation Web UI (install on host PC only, never required on edge boards)
+pip install -e ".[ui]"
+
+# Install all PyPI-available edge/benchmark dependencies
 pip install -e ".[all]"
 ```
 
@@ -76,6 +79,17 @@ onedge --config <path> [--model <path>] [--modes <mode ...>] [--output-dir <dir>
 - `--output-dir`: Override `output.dir` where `<run_id>/report.json` is written.
 - `--no-progress`: Disable `tqdm` progress bars.
 
+## Local Workstation Web UI (`ui/`)
+
+Run the companion Web UI on your **local PC** to connect to a remote NPU board over SSH and stream commands executed inside the board's `OnEdge` directory:
+
+```bash
+pip install -e ".[ui]"
+python -m ui.app
+```
+
+By default, the server binds to `http://127.0.0.1:8080` (override with `--host` / `--port` or `ONEDGE_HOST` / `ONEDGE_PORT`; non-loopback binding requires `ONEDGE_AUTH_TOKEN`).
+
 ## Project Structure
 
 ```text
@@ -91,6 +105,12 @@ OnEdge/
 │   └── tasks/
 │       └── detection_coco.py
 ├── telemetry/               # Telemetry collector interface & registry
+├── ui/                      # Local workstation SSH Web UI (companion to ToEdge)
+│   ├── ssh_client.py        # Reusable Paramiko SSHSession & streaming buffer
+│   ├── app.py               # NiceGUI web server (`python -m ui.app`)
+│   ├── components.py        # Shared header, theme injection, and log helpers
+│   ├── tokens.css           # Modern Dark Tactile design tokens
+│   └── style.css            # Tactile cards, recessed fields, and console styles
 └── tests/                   # Unit tests
 ```
 
