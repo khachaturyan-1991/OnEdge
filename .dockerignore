@@ -1,0 +1,12 @@
+.git/
+.venv/
+.agents/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+data/
+results/
+configs/*.json
+skills-lock.json
+repo.txt

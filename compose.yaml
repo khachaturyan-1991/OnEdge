@@ -1,0 +1,29 @@
+services:
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    ports:
+      - "${ONEDGE_BIND_ADDRESS:-127.0.0.1}:${ONEDGE_PORT:-8080}:${ONEDGE_PORT:-8080}"
+    volumes:
+      - ./ui:/workspace/ui:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ONEDGE_BIND_ADDRESS=${ONEDGE_BIND_ADDRESS:-127.0.0.1}
+      - ONEDGE_PORT=${ONEDGE_PORT:-8080}
+      - ONEDGE_AUTH_TOKEN=${ONEDGE_AUTH_TOKEN:-}
+      - ONEDGE_SSH_HOST=${ONEDGE_SSH_HOST:-}
+      - ONEDGE_SSH_PORT=${ONEDGE_SSH_PORT:-22}
+      - ONEDGE_SSH_USER=${ONEDGE_SSH_USER:-root}
+      - ONEDGE_REMOTE_DIR=${ONEDGE_REMOTE_DIR:-~/OnEdge}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, urllib.request; tok = os.environ.get('ONEDGE_AUTH_TOKEN', '').strip(); headers = {'Authorization': f'Bearer {tok}'} if tok else {}; req = urllib.request.Request(f'http://127.0.0.1:{os.environ.get(\\\"ONEDGE_PORT\\\", \\\"8080\\\")}/', headers=headers); urllib.request.urlopen(req, timeout=3)\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -1,0 +1,15 @@
+# OnEdge UI — lightweight local workstation image with NiceGUI & Paramiko
+FROM python:3.12-slim-bookworm
+
+WORKDIR /workspace
+
+# Install only the UI package and its [ui] optional dependencies
+COPY pyproject.toml .
+COPY ui/ ./ui/
+RUN python -m pip install --no-cache-dir --upgrade "pip>=25.0" && \
+    python -m pip install --no-cache-dir ".[ui]" && \
+    python -m pip check
+
+EXPOSE 8080
+
+CMD ["python", "-m", "ui.app"]
