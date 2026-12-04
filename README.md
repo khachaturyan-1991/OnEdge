@@ -81,14 +81,24 @@ onedge --config <path> [--model <path>] [--modes <mode ...>] [--output-dir <dir>
 
 ## Local Workstation Web UI (`ui/`)
 
-Run the companion Web UI on your **local PC** to connect to a remote NPU board over SSH and stream commands executed inside the board's `OnEdge` directory:
+Run the companion Web UI on your **local PC** to connect to a remote NPU board over SSH and stream commands executed inside the board's `OnEdge` directory.
+
+### Option 1: Docker Container (Recommended — no virtual environment required)
+
+```bash
+docker compose up -d --build ui
+```
+
+Open `http://127.0.0.1:8080` in your browser. Stop with `docker compose down`.
+
+### Option 2: Direct Python
 
 ```bash
 pip install -e ".[ui]"
 python -m ui.app
 ```
 
-By default, the server binds to `http://127.0.0.1:8080` (override with `--host` / `--port` or `ONEDGE_HOST` / `ONEDGE_PORT`; non-loopback binding requires `ONEDGE_AUTH_TOKEN`).
+By default, the UI is bound to `http://127.0.0.1:8080` (override with `ONEDGE_BIND_ADDRESS` / `ONEDGE_PORT` or `--host` / `--port`; non-loopback binding requires `ONEDGE_AUTH_TOKEN`).
 
 ## Project Structure
 

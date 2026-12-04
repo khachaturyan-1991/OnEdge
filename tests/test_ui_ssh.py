@@ -348,11 +348,20 @@ class TestUISecurityAndIsolation(unittest.TestCase):
         self.assertTrue(is_loopback_address("[::1]"))
         self.assertFalse(is_loopback_address("0.0.0.0"))
 
-        host, port = resolve_runtime_bind_config(environ={})
+        host, port = resolve_runtime_bind_config(environ={}, in_docker=False)
         self.assertEqual((host, port), ("127.0.0.1", 8080))
 
+        docker_host, docker_port = resolve_runtime_bind_config(environ={}, in_docker=True)
+        self.assertEqual((docker_host, docker_port), ("0.0.0.0", 8080))
+
         with self.assertRaises(RuntimeError):
-            resolve_runtime_bind_config(host_override="0.0.0.0", environ={})
+            resolve_runtime_bind_config(
+                environ={"ONEDGE_BIND_ADDRESS": "0.0.0.0"},
+                in_docker=True,
+            )
+
+        with self.assertRaises(RuntimeError):
+            resolve_runtime_bind_config(host_override="0.0.0.0", environ={}, in_docker=False)
 
         host_authed, port_authed = resolve_runtime_bind_config(
             host_override="0.0.0.0",

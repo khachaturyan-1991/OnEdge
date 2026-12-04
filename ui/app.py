@@ -12,6 +12,7 @@ import atexit
 import base64
 import binascii
 import os
+from pathlib import Path
 import secrets
 import threading
 from typing import Any
@@ -55,17 +56,34 @@ def resolve_runtime_bind_config(
     host_override: str | None = None,
     port_override: int | None = None,
     environ: dict[str, str] | None = None,
+    in_docker: bool | None = None,
 ) -> tuple[str, int]:
-    """Resolve `(listen_host, port)` and require `ONEDGE_AUTH_TOKEN` for non-loopback exposure."""
+    """Resolve `(listen_host, port)` and require `ONEDGE_AUTH_TOKEN` for non-loopback exposure.
+
+    Inside a container (`/.dockerenv`), defaults `listen_host` to `0.0.0.0` so host port
+    forwarding (`127.0.0.1:<port>:<port>`) works while still enforcing `ONEDGE_AUTH_TOKEN`
+    whenever `ONEDGE_BIND_ADDRESS` or `ONEDGE_HOST` exposes a non-loopback interface.
+    """
     env = environ if environ is not None else os.environ
-    listen_host = (
-        str(host_override or env.get("ONEDGE_HOST") or env.get("ONEDGE_BIND_ADDRESS") or "127.0.0.1").strip()
-        or "127.0.0.1"
+    in_container = Path("/.dockerenv").exists() if in_docker is None else bool(in_docker)
+
+    bind_address = (
+        str(env.get("ONEDGE_BIND_ADDRESS") or "127.0.0.1").strip() or "127.0.0.1"
     )
+    explicit_host = str(host_override or env.get("ONEDGE_HOST") or "").strip()
+    if explicit_host:
+        listen_host = explicit_host
+    else:
+        listen_host = "0.0.0.0" if in_container else bind_address
+
+    effective_public_host = bind_address if (in_container and not explicit_host) else listen_host
     auth_token = str(env.get("ONEDGE_AUTH_TOKEN") or "").strip()
-    if not is_loopback_address(listen_host) and not auth_token:
+    if (
+        not is_loopback_address(bind_address)
+        or not is_loopback_address(effective_public_host)
+    ) and not auth_token:
         raise RuntimeError(
-            f"Refusing to expose OnEdge Web UI on non-loopback address '{listen_host}' "
+            f"Refusing to expose OnEdge Web UI on non-loopback address '{effective_public_host}' "
             "without authentication. Bind to 127.0.0.1 (default) or set ONEDGE_AUTH_TOKEN."
         )
 
