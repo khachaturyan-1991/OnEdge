@@ -198,6 +198,8 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             "benchmarking": False,
             "sync_text": "Not synced",
             "sync_cls": "save-indicator",
+            "env_text": "env: —",
+            "env_cls": "save-indicator",
             "bench_stage": "Idle",
             "bench_stage_cls": "save-indicator",
             "bench_pct": 0.0,
@@ -249,6 +251,11 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         "</h2>"
                     )
                     with ui.element("div").classes("console-meta-pills"):
+                        env_badge = (
+                            ui.label("env: —")
+                            .classes("save-indicator")
+                            .props('role="status" aria-live="polite" translate="no"')
+                        )
                         sync_badge = (
                             ui.label("Not synced")
                             .classes("save-indicator")
@@ -576,6 +583,8 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             if not sync_info:
                 stream_state["sync_text"] = "Not synced"
                 stream_state["sync_cls"] = "save-indicator"
+                stream_state["env_text"] = "env: —"
+                stream_state["env_cls"] = "save-indicator"
                 return
             short_hash = str(sync_info.get("hash") or "")[:7]
             if sync_info.get("synced"):
@@ -584,6 +593,14 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             else:
                 stream_state["sync_text"] = f"Up to date ({short_hash})"
                 stream_state["sync_cls"] = "save-indicator saved"
+
+            if "venv_active" in sync_info:
+                if sync_info.get("venv_active"):
+                    stream_state["env_text"] = "env: .venv"
+                    stream_state["env_cls"] = "save-indicator saved"
+                else:
+                    stream_state["env_text"] = "env: python3"
+                    stream_state["env_cls"] = "save-indicator warning"
 
         def sync_ui_state() -> None:
             connected = session.is_connected
@@ -611,6 +628,8 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             header_conn_badge.classes(replace=badge_cls)
             card_conn_pill.set_text("● Connected" if (connected and not syncing) else badge_text)
             card_conn_pill.classes(replace=badge_cls)
+            env_badge.set_text(str(stream_state["env_text"]))
+            env_badge.classes(replace=str(stream_state["env_cls"]))
             sync_badge.set_text(str(stream_state["sync_text"]))
             sync_badge.classes(replace=str(stream_state["sync_cls"]))
             cwd_pill.set_text(f"cwd: {session.repo_path}")
@@ -775,10 +794,14 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 )
                 flush_terminal_log()
                 if code == 0:
+                    stream_state["env_text"] = "env: .venv"
+                    stream_state["env_cls"] = "save-indicator saved"
                     exec_status_pill.set_text("● Env ready")
                     exec_status_pill.classes(replace="save-indicator saved")
                     append_log_line("[env] Remote .venv setup complete.", force_bottom=True)
                 else:
+                    stream_state["env_text"] = "env: python3"
+                    stream_state["env_cls"] = "save-indicator warning"
                     exec_status_pill.set_text(f"▲ Env exit {code}")
                     exec_status_pill.classes(replace="save-indicator missing")
                     append_log_line(
@@ -893,7 +916,45 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 await run.io_bound(
                     lambda: session.upload_text(yaml_text, ".onedge_active_config.yaml")
                 )
+                with buffer_lock:
+                    stream_state["bench_stage"] = "● Preparing Env"
+                    stream_state["bench_stage_cls"] = "save-indicator saving"
+                    stream_state["bench_dirty"] = True
+                flush_benchmark_ui()
+                bench_feedback.set_text("Checking and preparing remote dependencies…")
+                bench_feedback.classes(replace="connection-feedback")
+
+                deps_ok = await run.io_bound(
+                    lambda: session.ensure_config_deps(
+                        yaml_text,
+                        on_line=lambda _s, chunk: append_log_chunk(chunk),
+                    )
+                )
+                flush_terminal_log()
                 python_bin = await run.io_bound(session.detect_python_bin)
+                if python_bin == ".venv/bin/python":
+                    stream_state["env_text"] = "env: .venv"
+                    stream_state["env_cls"] = "save-indicator saved"
+                else:
+                    stream_state["env_text"] = "env: python3"
+                    stream_state["env_cls"] = "save-indicator warning"
+                sync_ui_state()
+
+                if not deps_ok:
+                    err_msg = (
+                        "Failed to install required dependencies on the remote board. "
+                        "Check the console log for details."
+                    )
+                    with buffer_lock:
+                        stream_state["bench_stage"] = "▲ Error"
+                        stream_state["bench_stage_cls"] = "save-indicator missing"
+                        stream_state["bench_dirty"] = True
+                    flush_benchmark_ui()
+                    bench_feedback.set_text(err_msg)
+                    bench_feedback.classes(replace="connection-feedback error")
+                    append_log_line(f"[env] {err_msg}", force_bottom=True)
+                    return
+
                 cmd = f"{python_bin} main.py --config .onedge_active_config.yaml --stream-json"
                 append_log_line(f"\n[{session.target_label} {session.repo_path}]$ {cmd}", force_bottom=True)
                 flush_terminal_log()
@@ -997,6 +1058,8 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             await run.io_bound(session.disconnect)
             stream_state["sync_text"] = "Not synced"
             stream_state["sync_cls"] = "save-indicator"
+            stream_state["env_text"] = "env: —"
+            stream_state["env_cls"] = "save-indicator"
             conn_feedback.set_text("Disconnected from remote board.")
             conn_feedback.classes(replace="connection-feedback")
             exec_status_pill.set_text("● Idle")

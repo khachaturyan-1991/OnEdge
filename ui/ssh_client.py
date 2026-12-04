@@ -18,6 +18,7 @@ import threading
 import time
 from typing import Any
 
+from ui.deps import resolve_required_deps
 from ui.sync import build_runtime_archive, compute_runtime_hash, resolve_repo_root
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -565,7 +566,21 @@ class SSHSession:
             self._last_sync_info = None
 
         if auto_sync:
-            return self.sync_runtime(repo_root=repo_root, force=False, on_status=on_status)
+            sync_info = self.sync_runtime(repo_root=repo_root, force=False, on_status=on_status)
+
+            def _venv_line(_stream: str, text: str) -> None:
+                if on_status is not None:
+                    for line in text.splitlines():
+                        if line.strip():
+                            on_status(line.strip())
+
+            venv_ok = self.ensure_venv(on_line=_venv_line if on_status is not None else None)
+            if isinstance(sync_info, dict):
+                sync_info["venv_active"] = venv_ok
+                sync_info["python_bin"] = ".venv/bin/python" if venv_ok else "python3"
+                with self._lock:
+                    self._last_sync_info = dict(sync_info)
+            return sync_info
         return None
 
     @staticmethod
@@ -711,32 +726,151 @@ class SSHSession:
             self._last_sync_info = info
         return info
 
+    def ensure_venv(
+        self,
+        on_line: Callable[[str, str], None] | None = None,
+    ) -> bool:
+        """Ensure `<repo_path>/.venv` exists with `--system-site-packages` and core editable install."""
+        if self.detect_python_bin() == ".venv/bin/python":
+            return True
+
+        def _emit(stream: str, msg: str) -> None:
+            if on_line is not None and msg:
+                on_line(stream, msg)
+
+        _emit("stdout", "Creating .venv (--system-site-packages) and installing core dependencies...\n")
+        cmd = "python3 -m venv --system-site-packages .venv && .venv/bin/pip install -e ."
+        try:
+            result = self.stream_command(
+                cmd,
+                remote_dir=self.repo_path,
+                on_output=lambda chunk: _emit("stdout", chunk),
+                combine_stderr=True,
+            )
+            ok = result.exit_code == 0 and not result.cancelled
+        except Exception as exc:
+            ok = False
+            _emit("stderr", f"[env] Warning: .venv setup failed ({exc}); falling back to system python3.\n")
+
+        if not ok:
+            _emit(
+                "stderr",
+                "[env] Warning: Failed to create .venv or install core package; "
+                "falling back to system python3.\n",
+            )
+            with self._lock:
+                client = self._client
+                remote_path = self._resolved_repo_path
+            if client is not None and self._is_connected_unlocked():
+                venv_py_expr = format_remote_dir_expr(f"{remote_path.rstrip('/')}/.venv/bin/python")
+                venv_dir_expr = format_remote_dir_expr(f"{remote_path.rstrip('/')}/.venv")
+                try:
+                    self._exec_simple(
+                        client,
+                        f"if [ ! -x {venv_py_expr} ]; then rm -rf {venv_dir_expr}; fi",
+                    )
+                except Exception:
+                    pass
+            return False
+
+        return True
+
+    def ensure_config_deps(
+        self,
+        yaml_text: str,
+        on_line: Callable[[str, str], None] | None = None,
+    ) -> bool:
+        """Probe required modules on the board and lazily install any missing optional deps."""
+        def _emit(stream: str, msg: str) -> None:
+            if on_line is not None and msg:
+                on_line(stream, msg)
+
+        spec = resolve_required_deps(yaml_text)
+        required_imports: list[tuple[str, str | None]] = list(spec.get("imports") or [])
+        if not required_imports:
+            return True
+
+        python_bin = self.detect_python_bin()
+        module_names = [mod for mod, _pkg in required_imports]
+        probe_args = " ".join(shlex.quote(m) for m in module_names)
+        probe_cmd = (
+            f"{python_bin} -c "
+            "\"import importlib.util, sys; "
+            "print(','.join(m for m in sys.argv[1:] if importlib.util.find_spec(m) is None))\" "
+            f"{probe_args}"
+        )
+
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+            client = self._client
+            remote_path = self._resolved_repo_path
+
+        dir_expr = format_remote_dir_expr(remote_path)
+        code, probe_out = self._exec_simple(client, f"cd {dir_expr} && {probe_cmd}")
+        missing_raw = probe_out.strip().splitlines()[-1].strip() if probe_out.strip() else ""
+        missing_set = {m.strip() for m in missing_raw.split(",") if m.strip()}
+
+        if code == 0 and not missing_set:
+            return True
+
+        if not missing_set and code not in (0, None):
+            # Probe itself failed unexpectedly; treat all non-core or all modules as needing check
+            missing_set = set(module_names)
+
+        _emit("stdout", f"[env] Missing dependencies detected: {', '.join(sorted(missing_set))}\n")
+
+        if python_bin != ".venv/bin/python":
+            self.ensure_venv(on_line=on_line)
+            python_bin = self.detect_python_bin()
+
+        pip_bin = ".venv/bin/pip" if python_bin == ".venv/bin/python" else f"{python_bin} -m pip"
+
+        extras: list[str] = []
+        standalone_pkgs: list[str] = []
+        needs_base_editable = False
+
+        for mod, pip_spec in required_imports:
+            if mod not in missing_set:
+                continue
+            if pip_spec is None:
+                needs_base_editable = True
+            elif pip_spec.startswith(".[") and pip_spec.endswith("]"):
+                for extra in pip_spec[2:-1].split(","):
+                    cleaned = extra.strip()
+                    if cleaned and cleaned not in extras:
+                        extras.append(cleaned)
+            elif pip_spec not in standalone_pkgs:
+                standalone_pkgs.append(pip_spec)
+
+        install_parts: list[str] = []
+        if extras:
+            install_parts.append(f'-e ".[{",".join(extras)}]"')
+        elif needs_base_editable:
+            install_parts.append("-e .")
+
+        for pkg in standalone_pkgs:
+            install_parts.append(shlex.quote(pkg))
+
+        if not install_parts:
+            return True
+
+        install_cmd = f"{pip_bin} install {' '.join(install_parts)}"
+        _emit("stdout", f"[env] Running: {install_cmd}\n")
+        result = self.stream_command(
+            install_cmd,
+            remote_dir=self.repo_path,
+            on_output=lambda chunk: _emit("stdout", chunk),
+            combine_stderr=True,
+        )
+        return result.exit_code == 0 and not result.cancelled
+
     def bootstrap_env(
         self,
         on_line: Callable[[str, str], None] | None = None,
     ) -> int:
         """Create `.venv --system-site-packages` if missing and editable-install OnEdge on the board."""
-        bootstrap_cmd = (
-            "if [ ! -d .venv ]; then "
-            "echo '[env] Creating .venv (--system-site-packages)...' && "
-            "python3 -m venv --system-site-packages .venv || exit $?; "
-            "fi; "
-            "echo '[env] Installing OnEdge package into .venv...'; "
-            ".venv/bin/python -m pip install --no-deps --no-build-isolation -e . "
-            "|| .venv/bin/python -m pip install -e ."
-        )
-
-        def _forward_chunk(chunk: str) -> None:
-            if on_line is not None and chunk:
-                on_line("stdout", chunk)
-
-        result = self.stream_command(
-            bootstrap_cmd,
-            remote_dir=self.repo_path,
-            on_output=_forward_chunk,
-            combine_stderr=True,
-        )
-        return int(result.exit_code) if result.exit_code is not None else 1
+        return 0 if self.ensure_venv(on_line=on_line) else 1
 
     def _resolve_remote_subpath(self, remote_path: str) -> str:
         cleaned = _validate_remote_dir(remote_path)

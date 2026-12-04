@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ui.deps import CORE_IMPORTS, resolve_required_deps
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     EVENT_PREFIX,
@@ -28,6 +29,7 @@ from ui.sync import (
 
 __all__ = [
     "CommandResult",
+    "CORE_IMPORTS",
     "DEFAULT_REMOTE_REPO_PATH",
     "EVENT_PREFIX",
     "EXCLUDE_DIRS",
@@ -46,4 +48,5 @@ __all__ = [
     "parse_event_line",
     "parse_ssh_target",
     "resolve_repo_root",
+    "resolve_required_deps",
 ]
