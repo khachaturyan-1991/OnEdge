@@ -13,6 +13,7 @@ _PROCESSING_IMPORTS: dict[str, tuple[str, str]] = {
     "yolov8": ("processing.detection", "YoloV8"),
     "yolov8_pose": ("processing.detection", "YoloV8Pose"),
     "yolov8pose": ("processing.detection", "YoloV8Pose"),
+    "hailo_nms": ("processing.detection", "HailoNms"),
 }
 
 

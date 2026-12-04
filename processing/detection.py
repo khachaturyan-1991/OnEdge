@@ -158,6 +158,78 @@ def _parse_image_size(raw: Any) -> tuple[int, int]:
     return (int(raw[-2]), int(raw[-1]))
 
 
+def _letterbox_rgb(
+    x: np.ndarray,
+    image_size: tuple[int, int],
+    *,
+    letterbox: bool,
+    pad_value: int,
+) -> tuple[np.ndarray, tuple[int, int, float, float, float | None]]:
+    """Convert BGR image to resized/letterboxed RGB HWC uint8 and return `(img, meta)`."""
+    orig_h, orig_w = x.shape[:2]
+    target_h, target_w = image_size
+    img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
+    if letterbox:
+        scale = min(target_h / orig_h, target_w / orig_w)
+        new_w = int(round(orig_w * scale))
+        new_h = int(round(orig_h * scale))
+        if (orig_w, orig_h) != (new_w, new_h):
+            img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+        pad_w = (target_w - new_w) / 2.0
+        pad_h = (target_h - new_h) / 2.0
+        top = int(round(pad_h - 0.1))
+        bottom = int(round(pad_h + 0.1))
+        left = int(round(pad_w - 0.1))
+        right = int(round(pad_w + 0.1))
+        img = cv2.copyMakeBorder(
+            img,
+            top,
+            bottom,
+            left,
+            right,
+            cv2.BORDER_CONSTANT,
+            value=(pad_value, pad_value, pad_value),
+        )
+        meta: tuple[int, int, float, float, float | None] = (
+            orig_h,
+            orig_w,
+            scale,
+            float(left),
+            float(top),
+        )
+    else:
+        img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        meta = (
+            orig_h,
+            orig_w,
+            target_w / orig_w,
+            target_h / orig_h,
+            None,
+        )
+    return img, meta
+
+
+def _rescale_xyxy_boxes(
+    boxes: np.ndarray,
+    meta: tuple[int, int, float, float, float | None] | None,
+) -> np.ndarray:
+    """Invert letterbox/stretch scaling on `[x1, y1, x2, y2]` boxes and clip to image bounds."""
+    if meta is None or boxes.size == 0:
+        return boxes
+    orig_h, orig_w, scale_or_sx, pad_x_or_sy, pad_y = meta
+    out = boxes.copy()
+    if pad_y is not None:
+        out[:, [0, 2]] = (out[:, [0, 2]] - pad_x_or_sy) / scale_or_sx
+        out[:, [1, 3]] = (out[:, [1, 3]] - pad_y) / scale_or_sx
+    else:
+        out[:, [0, 2]] /= scale_or_sx
+        out[:, [1, 3]] /= pad_x_or_sy
+    out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0.0, float(orig_w))
+    out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0.0, float(orig_h))
+    return out
+
+
 class YoloV7(ProcessingCore):
     """Vendor-agnostic pure-NumPy YOLOv7 pre/postprocessing."""
 
@@ -188,43 +260,12 @@ class YoloV7(ProcessingCore):
         self._last_meta: tuple[int, int, float, float, float | None] | None = None
 
     def preprocess(self, x: np.ndarray) -> np.ndarray:
-        orig_h, orig_w = x.shape[:2]
-        target_h, target_w = self.image_size
-
-        img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
-        if self.letterbox:
-            scale = min(target_h / orig_h, target_w / orig_w)
-            new_w = int(round(orig_w * scale))
-            new_h = int(round(orig_h * scale))
-            if (orig_w, orig_h) != (new_w, new_h):
-                img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-
-            pad_w = (target_w - new_w) / 2.0
-            pad_h = (target_h - new_h) / 2.0
-            top = int(round(pad_h - 0.1))
-            bottom = int(round(pad_h + 0.1))
-            left = int(round(pad_w - 0.1))
-            right = int(round(pad_w + 0.1))
-            img = cv2.copyMakeBorder(
-                img,
-                top,
-                bottom,
-                left,
-                right,
-                cv2.BORDER_CONSTANT,
-                value=(self.pad_value, self.pad_value, self.pad_value),
-            )
-            self._last_meta = (orig_h, orig_w, scale, float(left), float(top))
-        else:
-            img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-            self._last_meta = (
-                orig_h,
-                orig_w,
-                target_w / orig_w,
-                target_h / orig_h,
-                None,
-            )
-
+        img, self._last_meta = _letterbox_rgb(
+            x,
+            self.image_size,
+            letterbox=self.letterbox,
+            pad_value=self.pad_value,
+        )
         arr = img.astype(np.float32)
         if not self.input_normalized_in_model:
             arr /= 255.0
@@ -321,19 +362,7 @@ class YoloV7(ProcessingCore):
         )
 
     def _rescale_boxes(self, boxes: np.ndarray) -> np.ndarray:
-        if self._last_meta is None or boxes.size == 0:
-            return boxes
-        orig_h, orig_w, scale_or_sx, pad_x_or_sy, pad_y = self._last_meta
-        out = boxes.copy()
-        if pad_y is not None:
-            out[:, [0, 2]] = (out[:, [0, 2]] - pad_x_or_sy) / scale_or_sx
-            out[:, [1, 3]] = (out[:, [1, 3]] - pad_y) / scale_or_sx
-        else:
-            out[:, [0, 2]] /= scale_or_sx
-            out[:, [1, 3]] /= pad_x_or_sy
-        out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0.0, float(orig_w))
-        out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0.0, float(orig_h))
-        return out
+        return _rescale_xyxy_boxes(boxes, self._last_meta)
 
     def postprocess(
         self, outputs: Sequence[np.ndarray]
@@ -502,3 +531,142 @@ class YoloV8Pose(EmptyProcessing):
 
         classes = np.zeros(scores.size, dtype=np.int64)
         return boxes, scores, classes, keypoints
+
+
+class HailoNms(ProcessingCore):
+    """Pre/post-processing for Hailo `.hef` models with on-chip `HAILO NMS BY CLASS`."""
+
+    def __init__(self, config: dict | None = None) -> None:
+        super().__init__(config)
+        cfg = config or {}
+        params = (
+            cfg["processing"]
+            if isinstance(cfg.get("processing"), dict)
+            else cfg
+        )
+
+        self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
+        self.score_threshold: float = float(params.get("score_threshold", 0.2))
+        self.letterbox: bool = bool(params.get("letterbox", True))
+        self.pad_value: int = int(params.get("pad_value", 114))
+        self.input_normalized_in_model: bool = bool(
+            params.get("input_normalized_in_model", True)
+        )
+        self._last_meta: tuple[int, int, float, float, float | None] | None = None
+
+    def preprocess(self, x: np.ndarray) -> np.ndarray:
+        img, self._last_meta = _letterbox_rgb(
+            x,
+            self.image_size,
+            letterbox=self.letterbox,
+            pad_value=self.pad_value,
+        )
+        if self.input_normalized_in_model:
+            arr = img.astype(np.uint8, copy=False)
+        else:
+            arr = img.astype(np.float32) / 255.0
+        arr = np.transpose(arr, (2, 0, 1))
+        return np.ascontiguousarray(arr[None, ...])
+
+    @staticmethod
+    def _unpack_class_detections(outputs: Any) -> list[np.ndarray]:
+        """Normalize Hailo `HAILO NMS BY CLASS` outputs into a per-class list of `(K, 5)` arrays."""
+        if isinstance(outputs, dict):
+            if len(outputs) == 1:
+                outputs = next(iter(outputs.values()))
+            else:
+                raise ValueError(
+                    f"Expected single NMS output tensor, got dict with keys {list(outputs.keys())}"
+                )
+
+        if isinstance(outputs, (list, tuple)):
+            if len(outputs) == 0:
+                return []
+            if len(outputs) == 1:
+                inner = outputs[0]
+                if isinstance(inner, (list, tuple)):
+                    outputs = inner
+                elif isinstance(inner, np.ndarray) and inner.ndim >= 3:
+                    outputs = inner
+
+        if isinstance(outputs, np.ndarray):
+            arr = np.asarray(outputs, dtype=np.float32)
+            if arr.ndim == 4 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim != 3:
+                raise ValueError(
+                    f"Unsupported dense Hailo NMS output shape {outputs.shape}"
+                )
+            if arr.shape[1] == 5 and arr.shape[2] != 5:
+                arr = np.transpose(arr, (0, 2, 1))
+            elif arr.shape[2] != 5:
+                raise ValueError(
+                    f"Unsupported dense Hailo NMS output shape {outputs.shape}; "
+                    "expected (C, 5, max_boxes) or (C, max_boxes, 5)"
+                )
+            return [arr[c] for c in range(arr.shape[0])]
+
+        if isinstance(outputs, (list, tuple)):
+            per_class: list[np.ndarray] = []
+            for item in outputs:
+                cls_arr = np.asarray(item, dtype=np.float32)
+                if cls_arr.size == 0:
+                    per_class.append(np.empty((0, 5), dtype=np.float32))
+                else:
+                    per_class.append(cls_arr.reshape(-1, 5))
+            return per_class
+
+        raise TypeError(
+            f"Unsupported Hailo NMS output type: {type(outputs).__name__}"
+        )
+
+    def postprocess(
+        self, outputs: Any
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        per_class = self._unpack_class_detections(outputs)
+        target_h, target_w = self.image_size
+
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
+        all_classes: list[np.ndarray] = []
+
+        for cls_id, dets in enumerate(per_class):
+            if dets.size == 0:
+                continue
+            scores = dets[:, 4]
+            mask = scores >= self.score_threshold
+            if not np.any(mask):
+                continue
+
+            selected = dets[mask]
+            # Hailo NMS columns: [y_min, x_min, y_max, x_max, score] normalized in [0, 1]
+            xyxy = np.stack(
+                (
+                    selected[:, 1] * float(target_w),
+                    selected[:, 0] * float(target_h),
+                    selected[:, 3] * float(target_w),
+                    selected[:, 2] * float(target_h),
+                ),
+                axis=-1,
+            ).astype(np.float32, copy=False)
+
+            all_boxes.append(xyxy)
+            all_scores.append(selected[:, 4].astype(np.float32, copy=False))
+            all_classes.append(
+                np.full(selected.shape[0], cls_id, dtype=np.int64)
+            )
+
+        if not all_boxes:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
+
+        boxes = _rescale_xyxy_boxes(
+            np.concatenate(all_boxes, axis=0),
+            self._last_meta,
+        )
+        scores = np.concatenate(all_scores, axis=0).astype(np.float32, copy=False)
+        class_ids = np.concatenate(all_classes, axis=0).astype(np.int64, copy=False)
+        return boxes, scores, class_ids
