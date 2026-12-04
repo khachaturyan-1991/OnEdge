@@ -14,9 +14,45 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Inference backends
 onnx = ["onnxruntime>=1.17"]
+tflite = ["ai-edge-litert>=1.0"]
+# Vendor SDK backends (not available on PyPI; install from vendor SDKs):
+#   hailo:    hailo_platform (HailoRT SDK)
+#   deepx:    dx_engine (DEEPX DX-RT SDK)
+#   qualcomm: qai_appbuilder (Qualcomm QAIRT SDK)
+
+# Benchmark tasks & configuration
 benchmark = ["pyyaml>=6.0"]
-vision = ["opencv-python>=4.8", "torch>=2.1", "torchvision>=0.16"]
+coco = [
+    "pycocotools>=2.0",
+    "opencv-python>=4.8",
+    "pyyaml>=6.0",
+]
+
+# Processing pipelines
+detection = ["opencv-python>=4.8"]
+classification = [
+    "opencv-python>=4.8",
+    "torch>=2.1",
+    "torchvision>=0.16",
+]
+vision = [
+    "opencv-python>=4.8",
+    "torch>=2.1",
+    "torchvision>=0.16",
+]
+
+# Convenience extra for all PyPI-installable optional dependencies
+all = [
+    "onnxruntime>=1.17",
+    "ai-edge-litert>=1.0",
+    "pyyaml>=6.0",
+    "pycocotools>=2.0",
+    "opencv-python>=4.8",
+    "torch>=2.1",
+    "torchvision>=0.16",
+]
 
 [project.scripts]
 onedge = "main:main"

@@ -1,0 +1,101 @@
+# OnEdge
+
+Cross-vendor edge AI model loader and benchmarking suite for AI models exported to different NPUs and edge runtimes.
+
+## Features
+
+- **Unified NPU / Runtime Loader**: Load and run inference through a single `LoadCore` interface across multiple hardware backends.
+- **Benchmarking Suite**: Measure `latency` (mean, std, min/max, p50/p95/p99, FPS, pre/infer/post stage breakdown), `soak` (sustained FPS and throttling), and `accuracy` (e.g., COCO detection mAP via `pycocotools`).
+- **Built-in Processing Pipelines**: Pre/post-processing for `yolov7`, `yolov7_onnx`, `yolov8`, `yolov8_pose`, `mobilenetv2`, or `empty`/`none` for raw tensor benchmarking.
+- **Case-Specific Dependencies**: Install only the backend and task dependencies you need.
+
+## Supported Backends
+
+| Backend | Extensions | Runtime / SDK | PyPI Extra |
+| --- | --- | --- | --- |
+| ONNX Runtime | `.onnx` | `onnxruntime` | `onnx` |
+| TFLite / LiteRT | `.tflite` | `ai_edge_litert` or `tflite_runtime` | `tflite` |
+| Hailo | `.hef` | `hailo_platform` (HailoRT SDK) | Vendor SDK |
+| DEEPX | `.dxnn` | `dx_engine` (DEEPX DX-RT SDK) | Vendor SDK |
+| Qualcomm QAIRT / QNN | `.bin`, `.dlc`, `.so` | `qai_appbuilder` (Qualcomm QAIRT SDK) | Vendor SDK |
+
+## Installation
+
+Requires Python `>=3.11`.
+
+Install the core package:
+
+```bash
+pip install -e .
+```
+
+Install case-specific extras depending on your target NPU/runtime and benchmark task:
+
+```bash
+# Benchmark COCO object detection with ONNX Runtime
+pip install -e ".[coco,onnx]"
+
+# Benchmark with TFLite / LiteRT
+pip install -e ".[tflite,benchmark]"
+
+# Detection pre/post-processing only (OpenCV, without PyTorch)
+pip install -e ".[detection]"
+
+# Classification pre/post-processing (OpenCV + PyTorch + torchvision)
+pip install -e ".[classification]"
+
+# Install all PyPI-available optional dependencies
+pip install -e ".[all]"
+```
+
+> **Note:** Vendor NPU backends (`hailo_platform`, `dx_engine`, `qai_appbuilder`) are distributed through their respective vendor SDKs rather than PyPI and must be installed in your environment separately. For Qualcomm QAIRT, set `QAIRT_SDK_ROOT` or `QNN_SDK_ROOT`.
+
+## Quick Start
+
+Run a benchmark using one of the configs in [`configs/`](configs):
+
+```bash
+onedge --config configs/yolov8_coco.yaml
+```
+
+Or run a COCO detection accuracy + latency + soak benchmark:
+
+```bash
+onedge --config configs/yolov7_coco.yaml
+```
+
+### CLI Options
+
+```text
+onedge --config <path> [--model <path>] [--modes <mode ...>] [--output-dir <dir>] [--no-progress]
+```
+
+- `--config`: Path to a YAML or JSON benchmark configuration file.
+- `--model`: Override `model.path` from the config.
+- `--modes`: Override `benchmark.modes` (e.g., `--modes latency soak accuracy`).
+- `--output-dir`: Override `output.dir` where `<run_id>/report.json` is written.
+- `--no-progress`: Disable `tqdm` progress bars.
+
+## Project Structure
+
+```text
+OnEdge/
+├── main.py                  # CLI entrypoint (`onedge`)
+├── configs/                 # Example YAML benchmark configurations
+├── loader/                  # Model loading core, registry, and NPU/runtime backends
+│   ├── load_core.py
+│   ├── registry.py
+│   └── backends/            # onnx, tflite, hailo, deepx, qualcomm
+├── processing/              # Pre/post-processing pipelines & registry
+├── benchmark/               # BenchmarkCore, config, runner, drift, report, datasets, tasks
+│   └── tasks/
+│       └── detection_coco.py
+├── telemetry/               # Telemetry collector interface & registry
+└── tests/                   # Unit tests
+```
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests
+```
