@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from benchmark.config import BenchmarkConfig
 from benchmark.core import BenchmarkCore, SyntheticBenchmark
 from benchmark.tasks.detection_coco import DetectionCocoBenchmark
@@ -19,7 +21,12 @@ def register_benchmark(
     _BENCHMARK_REGISTRY[dataset_format.strip().lower()] = cls
 
 
-def create_benchmark(config: BenchmarkConfig) -> BenchmarkCore:
+def create_benchmark(
+    config: BenchmarkConfig,
+    *,
+    stream_json: bool = False,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> BenchmarkCore:
     """Instantiate the appropriate BenchmarkCore for config.dataset."""
     dataset_format = (
         config.dataset.format.strip().lower()
@@ -32,6 +39,8 @@ def create_benchmark(config: BenchmarkConfig) -> BenchmarkCore:
         raise ValueError(
             f"Unsupported dataset format {dataset_format!r}. Supported: {supported}"
         )
+    if stream_json or on_event is not None:
+        return cls(config, stream_json=stream_json, on_event=on_event)
     return cls(config)
 
 

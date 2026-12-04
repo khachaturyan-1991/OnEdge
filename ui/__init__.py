@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from ui.ssh_client import (
+    DEFAULT_REMOTE_REPO_PATH,
+    EVENT_PREFIX,
     CommandResult,
     SSHCommandRunningError,
     SSHConnectionConfig,
@@ -12,10 +14,25 @@ from ui.ssh_client import (
     TerminalStreamBuffer,
     build_remote_shell_command,
     format_remote_dir_expr,
+    parse_event_line,
+    parse_ssh_target,
+)
+from ui.sync import (
+    EXCLUDE_DIRS,
+    EXCLUDE_SUFFIXES,
+    RUNTIME_INCLUDE,
+    build_runtime_archive,
+    compute_runtime_hash,
+    resolve_repo_root,
 )
 
 __all__ = [
     "CommandResult",
+    "DEFAULT_REMOTE_REPO_PATH",
+    "EVENT_PREFIX",
+    "EXCLUDE_DIRS",
+    "EXCLUDE_SUFFIXES",
+    "RUNTIME_INCLUDE",
     "SSHCommandRunningError",
     "SSHConnectionConfig",
     "SSHConnectionError",
@@ -23,5 +40,10 @@ __all__ = [
     "SSHSession",
     "TerminalStreamBuffer",
     "build_remote_shell_command",
+    "build_runtime_archive",
+    "compute_runtime_hash",
     "format_remote_dir_expr",
+    "parse_event_line",
+    "parse_ssh_target",
+    "resolve_repo_root",
 ]

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 from collections import deque
+import io
 from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +19,7 @@ from ui.ssh_client import (
     TerminalStreamBuffer,
     build_remote_shell_command,
     format_remote_dir_expr,
+    parse_event_line,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -202,6 +205,21 @@ class TestSSHHelpersAndBuffer(unittest.TestCase):
             "Starting warmup\nLatency: 100%|████| 4/4\nDone\n",
         )
 
+    def test_parse_event_line_extracts_events_from_mixed_stdout(self) -> None:
+        mixed = [
+            "[HailoRT] [info] Device initialized",
+            '@@ONEDGE_EVENT@@{"type":"start","run_name":"yolov8","modes":["latency"]}',
+            "Random warning without prefix",
+            '@@ONEDGE_EVENT@@{"type":"progress","stage":"latency","pct":50.0,"fps":42.5}',
+            "@@ONEDGE_EVENT@@{not-valid-json",
+            '@@ONEDGE_EVENT@@{"type":"complete","run_id":"r1","report_path":"results/r1/report.json"}',
+        ]
+        parsed = [evt for line in mixed if (evt := parse_event_line(line)) is not None]
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0]["type"], "start")
+        self.assertEqual(parsed[1]["fps"], 42.5)
+        self.assertEqual(parsed[2]["run_id"], "r1")
+
 
 class TestSSHSession(unittest.TestCase):
     def test_connect_and_disconnect_lifecycle(self) -> None:
@@ -216,6 +234,7 @@ class TestSSHSession(unittest.TestCase):
                 username="root",
                 key_filename="~/.ssh/id_ed25519",
                 remote_dir="/opt/OnEdge",
+                auto_sync=False,
             )
             self.assertTrue(session.is_connected)
             self.assertEqual(session.target_label, "root@192.168.1.42:2222")
@@ -235,7 +254,7 @@ class TestSSHSession(unittest.TestCase):
     def test_dropbear_passwordless_root_fallback(self) -> None:
         fake_client = _FakeSSHClient(fail_first_connect=True)
         session = SSHSession(client_factory=lambda: fake_client)
-        session.connect(host="10.0.0.15", username="root")
+        session.connect(host="10.0.0.15", username="root", auto_sync=False)
         self.assertTrue(session.is_connected)
         self.assertEqual(fake_client.transport.auth_none_calls, ["root"])
         session.disconnect()
@@ -244,7 +263,7 @@ class TestSSHSession(unittest.TestCase):
         fake_client = _FakeSSHClient(fail_all_connects=True)
         session = SSHSession(client_factory=lambda: fake_client)
         with self.assertRaises(SSHConnectionError):
-            session.connect(host="192.168.1.99", username="root", password="bad")
+            session.connect(host="192.168.1.99", username="root", password="bad", auto_sync=False)
         self.assertFalse(session.is_connected)
         self.assertTrue(fake_client.closed)
 
@@ -270,10 +289,9 @@ class TestSSHSession(unittest.TestCase):
             ],
             exit_status=0,
         )
-        fake_client.transport.next_channel = fake_channel
-
         session = SSHSession(client_factory=lambda: fake_client, poll_interval_s=0.001)
-        session.connect(host="192.168.1.50", username="root", remote_dir="~/OnEdge")
+        session.connect(host="192.168.1.50", username="root", remote_dir="~/OnEdge", auto_sync=False)
+        fake_client.transport.next_channel = fake_channel
 
         received: list[str] = []
         result = session.stream_command(
@@ -291,12 +309,12 @@ class TestSSHSession(unittest.TestCase):
 
     def test_iter_command_yields_chunks_live(self) -> None:
         fake_client = _FakeSSHClient()
+        session = SSHSession(client_factory=lambda: fake_client, poll_interval_s=0.001)
+        session.connect(host="192.168.1.50", auto_sync=False)
         fake_client.transport.next_channel = _FakeChannel(
             chunks=[b"alpha\n", b"beta\n"],
             exit_status=0,
         )
-        session = SSHSession(client_factory=lambda: fake_client, poll_interval_s=0.001)
-        session.connect(host="192.168.1.50")
 
         chunks = list(session.iter_command("echo alpha && echo beta"))
         self.assertEqual("".join(chunks), "alpha\nbeta\n")
@@ -308,10 +326,10 @@ class TestSSHSession(unittest.TestCase):
             chunks=[b"Soak test running...\n"],
             block_until_closed=True,
         )
-        fake_client.transport.next_channel = blocking_channel
 
         session = SSHSession(client_factory=lambda: fake_client, poll_interval_s=0.005)
-        session.connect(host="192.168.1.50")
+        session.connect(host="192.168.1.50", auto_sync=False)
+        fake_client.transport.next_channel = blocking_channel
 
         result_holder: dict[str, object] = {}
 
@@ -339,6 +357,73 @@ class TestSSHSession(unittest.TestCase):
         self.assertIn("INT", blocking_channel.signals)
         self.assertFalse(session.cancel_command())
         session.disconnect()
+
+    def test_upload_text_download_file_and_detect_python_bin(self) -> None:
+        class _FakeSFTP:
+            def __init__(self) -> None:
+                self.files: dict[str, bytes] = {
+                    "/home/npu/.onedge_runner/results/run1/report.json": b'{"run_id": "run1"}'
+                }
+                self.closed = False
+
+            def putfo(self, fileobj: io.BytesIO, remotepath: str) -> None:
+                self.files[remotepath] = fileobj.read()
+
+            def get(self, remotepath: str, localpath: str) -> None:
+                Path(localpath).write_bytes(self.files[remotepath])
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_sftp = _FakeSFTP()
+
+        class _SFTPClient(_FakeSSHClient):
+            def __init__(self, has_venv: bool) -> None:
+                super().__init__()
+                self._has_venv = has_venv
+                self.commands: list[str] = []
+
+                outer = self
+
+                class _CustomTransport(_FakeTransport):
+                    def open_session(self) -> _FakeChannel:
+                        class _CmdCh(_FakeChannel):
+                            def exec_command(self, command: str) -> None:
+                                outer.commands.append(command)
+                                if 'printf "%s\\n" "$HOME"' in command:
+                                    self._stdout_queue = deque([b"/home/npu\n"])
+                                elif ".venv/bin/python" in command:
+                                    out = b"venv\n" if outer._has_venv else b"system\n"
+                                    self._stdout_queue = deque([out])
+
+                        return _CmdCh()
+
+                self.transport = _CustomTransport(active=False)
+
+            def open_sftp(self) -> _FakeSFTP:  # type: ignore[override]
+                return fake_sftp
+
+        client_with_venv = _SFTPClient(has_venv=True)
+        session = SSHSession(client_factory=lambda: client_with_venv, poll_interval_s=0.001)
+        session.connect("root@192.168.1.50", repo_path="~/.onedge_runner", auto_sync=False)
+
+        remote_cfg = session.upload_text("run_name: test\n", ".onedge_active_config.yaml")
+        self.assertEqual(remote_cfg, "/home/npu/.onedge_runner/.onedge_active_config.yaml")
+        self.assertEqual(fake_sftp.files[remote_cfg], b"run_name: test\n")
+        self.assertEqual(session.detect_python_bin(), ".venv/bin/python")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "results" / "run1" / "report.json"
+            out_path = session.download_file("results/run1/report.json", dest)
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(out_path.read_text(encoding="utf-8"), '{"run_id": "run1"}')
+        session.disconnect()
+
+        client_no_venv = _SFTPClient(has_venv=False)
+        session2 = SSHSession(client_factory=lambda: client_no_venv, poll_interval_s=0.001)
+        session2.connect("root@192.168.1.50", repo_path="~/.onedge_runner", auto_sync=False)
+        self.assertEqual(session2.detect_python_bin(), "python3")
+        session2.disconnect()
 
 
 class TestUISecurityAndIsolation(unittest.TestCase):

@@ -10,6 +10,8 @@ RUN python -m pip install --no-cache-dir --upgrade "pip>=25.0" && \
     python -m pip install --no-cache-dir ".[ui]" && \
     python -m pip check
 
+ENV ONEDGE_REPO_ROOT=/app
+
 EXPOSE 8080
 
 CMD ["python", "-m", "ui.app"]

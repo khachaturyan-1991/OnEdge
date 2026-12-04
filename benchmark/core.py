@@ -11,7 +11,7 @@ import platform
 import socket
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 import numpy as np
@@ -28,6 +28,8 @@ from benchmark.report import (
 from loader import LoadCore, load_model
 from processing import get_processing
 from telemetry import NoopTelemetryCollector, TelemetryCollector, TelemetrySample, create_telemetry_collector
+
+EVENT_PREFIX = "@@ONEDGE_EVENT@@"
 
 
 class BenchmarkState(Enum):
@@ -57,12 +59,55 @@ class BenchmarkCore(ABC):
         CREATED -> READY -> CLOSED
     """
 
-    def __init__(self, config: BenchmarkConfig) -> None:
+    def __init__(
+        self,
+        config: BenchmarkConfig,
+        *,
+        stream_json: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.config = config
         self.model: LoadCore | None = None
         self.telemetry: TelemetryCollector | None = None
         self._state: BenchmarkState = BenchmarkState.CREATED
         self._telemetry_running: bool = False
+        self._stream_json: bool = bool(stream_json)
+        self._on_event: Callable[[dict[str, Any]], None] | None = on_event
+        self._event_interval_s: float = 0.25
+
+    def _emit_event(self, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            self._on_event(payload)
+        if self._stream_json:
+            print(
+                f"{EVENT_PREFIX}{json.dumps(payload, separators=(',', ':'))}",
+                flush=True,
+            )
+
+    def _emit_progress(
+        self,
+        *,
+        stage: str,
+        current: float | int,
+        total: float | int,
+        fps: float | None = None,
+        temp_c: float | None = None,
+        power_w: float | None = None,
+    ) -> None:
+        pct = (float(current) / float(total) * 100.0) if float(total) > 0.0 else 100.0
+        pct = max(0.0, min(100.0, pct))
+        self._emit_event(
+            {
+                "type": "progress",
+                "stage": stage,
+                "current": current,
+                "total": total,
+                "pct": round(pct, 1),
+                "fps": round(fps, 2) if fps is not None else None,
+                "temp_c": round(temp_c, 2) if temp_c is not None else None,
+                "power_w": round(power_w, 2) if power_w is not None else None,
+            }
+        )
 
     def _build_loader_config_dict(self) -> dict[str, Any]:
         model_cfg = self.config.model
@@ -171,6 +216,15 @@ class BenchmarkCore(ABC):
             assert self.model is not None
             modes = self.config.benchmark.modes
 
+            self._emit_event(
+                {
+                    "type": "start",
+                    "run_name": self.config.run_name,
+                    "modes": list(modes),
+                    "model": self.config.model.path,
+                }
+            )
+
             latency_metrics: LatencyMetrics | None = None
             soak_metrics: SoakMetrics | None = None
             accuracy_metrics: dict[str, float] | None = None
@@ -181,15 +235,23 @@ class BenchmarkCore(ABC):
             sample = self._get_sample_input() if needs_sample else None
 
             if self.config.benchmark.warmup_runs > 0 and sample is not None:
+                self._emit_event({"type": "stage", "stage": "warmup", "status": "started"})
                 self._run_warmup(sample)
+                self._emit_event({"type": "stage", "stage": "warmup", "status": "done"})
 
             for mode in modes:
                 if mode == "latency":
+                    self._emit_event({"type": "stage", "stage": "latency", "status": "started"})
                     latency_metrics = self._run_latency(sample)
+                    self._emit_event({"type": "stage", "stage": "latency", "status": "done"})
                 elif mode == "soak":
+                    self._emit_event({"type": "stage", "stage": "soak", "status": "started"})
                     soak_metrics = self._run_soak(sample)
+                    self._emit_event({"type": "stage", "stage": "soak", "status": "done"})
                 elif mode == "accuracy":
+                    self._emit_event({"type": "stage", "stage": "accuracy", "status": "started"})
                     accuracy_metrics = self._run_accuracy()
+                    self._emit_event({"type": "stage", "stage": "accuracy", "status": "done"})
 
             now = datetime.now(timezone.utc)
             run_id = f"{self.config.run_name}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -209,22 +271,50 @@ class BenchmarkCore(ABC):
                 soak=soak_metrics,
                 accuracy=accuracy_metrics,
             )
-            save_report(report, self.config.output.dir)
+            report_path = save_report(report, self.config.output.dir)
+            self._emit_event(
+                {
+                    "type": "complete",
+                    "run_id": report.run_id,
+                    "report_path": str(report_path),
+                    "summary": {
+                        "latency_p50_ms": latency_metrics.p50_ms if latency_metrics else None,
+                        "latency_p95_ms": latency_metrics.p95_ms if latency_metrics else None,
+                        "latency_p99_ms": latency_metrics.p99_ms if latency_metrics else None,
+                        "latency_fps": latency_metrics.fps if latency_metrics else None,
+                        "soak_fps": soak_metrics.fps if soak_metrics else None,
+                        "peak_temp_c": soak_metrics.peak_temp_c if soak_metrics else None,
+                        "avg_power_w": soak_metrics.avg_power_w if soak_metrics else None,
+                        "fps_per_watt": soak_metrics.fps_per_watt if soak_metrics else None,
+                        "accuracy": accuracy_metrics,
+                    },
+                }
+            )
             return report
+        except Exception as exc:
+            self._emit_event({"type": "error", "message": str(exc)})
+            raise
         finally:
             self.teardown()
 
     @final
     def _run_warmup(self, sample: Any) -> None:
         assert self.model is not None
-        for _ in progress_iter(
-            range(self.config.benchmark.warmup_runs),
+        total = self.config.benchmark.warmup_runs
+        last_emit = time.perf_counter()
+        for idx in progress_iter(
+            range(total),
             desc="Warmup",
             unit="iter",
             disable=not self.config.benchmark.show_progress,
             leave=False,
         ):
             self.model.run(sample)
+            if self._stream_json or self._on_event is not None:
+                now = time.perf_counter()
+                if (now - last_emit) >= self._event_interval_s or idx == total - 1:
+                    self._emit_progress(stage="warmup", current=idx + 1, total=total)
+                    last_emit = now
 
     @final
     def _run_latency(self, sample: Any) -> LatencyMetrics:
@@ -234,8 +324,9 @@ class BenchmarkCore(ABC):
         preprocesses: list[float] = []
         infers: list[float] = []
         postprocesses: list[float] = []
+        last_emit = time.perf_counter()
 
-        for _ in progress_iter(
+        for idx in progress_iter(
             range(runs),
             desc="Latency",
             unit="iter",
@@ -247,6 +338,20 @@ class BenchmarkCore(ABC):
             preprocesses.append(float(timings["preprocess_ms"]))
             infers.append(float(timings["infer_ms"]))
             postprocesses.append(float(timings["postprocess_ms"]))
+
+            if self._stream_json or self._on_event is not None:
+                now = time.perf_counter()
+                if (now - last_emit) >= self._event_interval_s or idx == runs - 1:
+                    recent = totals[-16:]
+                    mean_recent = sum(recent) / len(recent)
+                    rolling_fps = 1000.0 / mean_recent if mean_recent > 0.0 else 0.0
+                    self._emit_progress(
+                        stage="latency",
+                        current=idx + 1,
+                        total=runs,
+                        fps=rolling_fps,
+                    )
+                    last_emit = now
 
         arr = np.asarray(totals, dtype=np.float64)
         mean_ms = float(np.mean(arr))
@@ -290,6 +395,9 @@ class BenchmarkCore(ABC):
         start = time.perf_counter()
         next_sample_at = start
         last_pbar_t = start
+        last_event_t = start
+        last_event_frames = 0
+        latest_sample: TelemetrySample | None = None
         reported_s = 0.0
         try:
             while True:
@@ -306,6 +414,7 @@ class BenchmarkCore(ABC):
                     reading = self.telemetry.sample()
                     if reading is not None:
                         samples.append(reading)
+                        latest_sample = reading
                     next_sample_at = done + interval_s
                 if done - last_pbar_t >= 0.25:
                     target_s = min(soak_total, round(done - start, 2))
@@ -314,6 +423,22 @@ class BenchmarkCore(ABC):
                         pbar.update(delta)
                         reported_s += delta
                     last_pbar_t = done
+                if (self._stream_json or self._on_event is not None) and (
+                    done - last_event_t >= self._event_interval_s
+                ):
+                    dt = max(done - last_event_t, 1e-9)
+                    df = len(frame_timestamps) - last_event_frames
+                    rolling_fps = df / dt
+                    self._emit_progress(
+                        stage="soak",
+                        current=round(min(duration_s, done - start), 2),
+                        total=round(duration_s, 2),
+                        fps=rolling_fps,
+                        temp_c=latest_sample.temp_c if latest_sample is not None else None,
+                        power_w=latest_sample.power_w if latest_sample is not None else None,
+                    )
+                    last_event_t = done
+                    last_event_frames = len(frame_timestamps)
         finally:
             remaining = max(0.0, soak_total - reported_s)
             if remaining > 0.0:
@@ -328,6 +453,15 @@ class BenchmarkCore(ABC):
         elapsed = max(time.perf_counter() - start, 1e-9)
         total_frames = len(frame_timestamps)
         fps = total_frames / elapsed
+        if self._stream_json or self._on_event is not None:
+            self._emit_progress(
+                stage="soak",
+                current=round(duration_s, 2),
+                total=round(duration_s, 2),
+                fps=fps,
+                temp_c=latest_sample.temp_c if latest_sample is not None else None,
+                power_w=latest_sample.power_w if latest_sample is not None else None,
+            )
 
         window_s = duration_s * 0.2
         if window_s > 0.0 and total_frames > 0:

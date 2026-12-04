@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Callable
 
 from benchmark.config import BenchmarkConfig
 from benchmark.core import BenchmarkCore
@@ -22,8 +23,14 @@ def _import_cv2() -> Any:
 class DetectionCocoBenchmark(BenchmarkCore):
     """COCO bounding-box detection benchmark."""
 
-    def __init__(self, config: BenchmarkConfig) -> None:
-        super().__init__(config)
+    def __init__(
+        self,
+        config: BenchmarkConfig,
+        *,
+        stream_json: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        super().__init__(config, stream_json=stream_json, on_event=on_event)
         params = config.dataset.params if config.dataset is not None else {}
 
         images_dir = params.get("images_dir")
@@ -118,12 +125,17 @@ class DetectionCocoBenchmark(BenchmarkCore):
 
         cv2 = _import_cv2()
         results: list[dict[str, Any]] = []
+        total_imgs = len(self._img_ids)
+        eval_start = time.perf_counter()
+        last_emit = eval_start
 
-        for img_id in progress_iter(
-            self._img_ids,
-            desc="COCO eval",
-            unit="img",
-            disable=not self.config.benchmark.show_progress,
+        for idx, img_id in enumerate(
+            progress_iter(
+                self._img_ids,
+                desc="COCO eval",
+                unit="img",
+                disable=not self.config.benchmark.show_progress,
+            )
         ):
             file_name = self._coco_gt.loadImgs(img_id)[0]["file_name"]
             img_path = self._images_dir / file_name
@@ -155,6 +167,17 @@ class DetectionCocoBenchmark(BenchmarkCore):
                         "score": float(score),
                     }
                 )
+            if self._stream_json or self._on_event is not None:
+                now = time.perf_counter()
+                if (now - last_emit) >= self._event_interval_s or idx == total_imgs - 1:
+                    elapsed = max(now - eval_start, 1e-9)
+                    self._emit_progress(
+                        stage="accuracy",
+                        current=idx + 1,
+                        total=total_imgs,
+                        fps=(idx + 1) / elapsed,
+                    )
+                    last_emit = now
 
         if not results:
             return {

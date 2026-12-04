@@ -12,18 +12,22 @@ import atexit
 import base64
 import binascii
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import threading
 from typing import Any
 
 from ui.components import autoscroll_log_textarea, inject_theme, render_header
 from ui.ssh_client import (
+    DEFAULT_REMOTE_REPO_PATH,
     SSHConnectionConfig,
     SSHError,
     SSHSession,
     TerminalStreamBuffer,
+    parse_event_line,
+    parse_ssh_target,
 )
+from ui.sync import resolve_repo_root
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _ACTIVE_SESSIONS: set[SSHSession] = set()
@@ -147,6 +151,18 @@ def shutdown_all_sessions() -> None:
         session.disconnect()
 
 
+def _list_local_configs(repo_root: Path) -> list[str]:
+    cfg_dir = repo_root / "configs"
+    if not cfg_dir.is_dir():
+        return []
+    files = sorted(
+        p.name
+        for p in cfg_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".yaml", ".yml")
+    )
+    return files
+
+
 def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None:
     """Register optional auth middleware and the main OnEdge remote console page."""
 
@@ -177,6 +193,20 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             "dirty": False,
             "force_bottom": False,
             "connecting": False,
+            "syncing": False,
+            "bootstrapping": False,
+            "benchmarking": False,
+            "sync_text": "Not synced",
+            "sync_cls": "save-indicator",
+            "bench_stage": "Idle",
+            "bench_stage_cls": "save-indicator",
+            "bench_pct": 0.0,
+            "bench_fps": "—",
+            "bench_temp": "—",
+            "bench_power": "—",
+            "bench_dirty": False,
+            "complete_event": None,
+            "bench_error": None,
             "history": [],
             "history_idx": -1,
         }
@@ -185,7 +215,7 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
         default_port = int(os.environ.get("ONEDGE_SSH_PORT", "22") or "22")
         default_user = os.environ.get("ONEDGE_SSH_USER", "root")
         default_key = os.environ.get("ONEDGE_SSH_KEY", "")
-        default_remote_dir = os.environ.get("ONEDGE_REMOTE_DIR", "~/OnEdge")
+        default_remote_dir = os.environ.get("ONEDGE_REMOTE_DIR", DEFAULT_REMOTE_REPO_PATH)
         session.set_remote_dir(default_remote_dir)
 
         def append_log_chunk(chunk: str) -> None:
@@ -218,13 +248,19 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         "Target Board Connection"
                         "</h2>"
                     )
-                    card_conn_pill = ui.label("● Disconnected").classes("save-indicator")
+                    with ui.element("div").classes("console-meta-pills"):
+                        sync_badge = (
+                            ui.label("Not synced")
+                            .classes("save-indicator")
+                            .props('role="status" aria-live="polite" translate="no"')
+                        )
+                        card_conn_pill = ui.label("● Disconnected").classes("save-indicator")
 
                 with ui.element("div").classes("connection-grid"):
                     with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-host" class="field-label">Host / IP Address</label>')
+                        ui.html('<label for="ssh-host" class="field-label">SSH Target (Host or user@host)</label>')
                         host_input = (
-                            ui.input(value=default_host, placeholder="192.168.1.50…")
+                            ui.input(value=default_host, placeholder="root@172.16.37.233 or 192.168.1.50…")
                             .props(
                                 'outlined dense input-id="ssh-host" name="ssh_host" '
                                 'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
@@ -276,10 +312,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         )
                     with ui.element("div").classes("field-stack"):
                         ui.html(
-                            '<label for="ssh-remote-dir" class="field-label">Remote OnEdge Directory</label>'
+                            '<label for="ssh-remote-dir" class="field-label">Remote Path</label>'
                         )
                         remote_dir_input = (
-                            ui.input(value=default_remote_dir, placeholder="~/OnEdge…")
+                            ui.input(value=default_remote_dir, placeholder="~/.onedge_runner…")
                             .props(
                                 'outlined dense input-id="ssh-remote-dir" name="remote_dir" '
                                 'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
@@ -289,17 +325,171 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
                 with ui.element("div").classes("connection-actions-row"):
                     conn_feedback = (
-                        ui.label("Enter board SSH details and click Connect.")
+                        ui.label("Enter board SSH details and click Connect to auto-sync runtime.")
                         .classes("connection-feedback")
                         .props('role="status" aria-live="polite"')
                     )
                     with ui.element("div").classes("command-buttons-group"):
+                        resync_btn = ui.button("Re-Sync", icon="sync").props("outline")
+                        setup_env_btn = ui.button("Setup Env", icon="build").props("outline")
                         disconnect_btn = ui.button("Disconnect", icon="link_off").props(
                             "outline color=negative"
                         )
                         connect_btn = ui.button("Connect", icon="link").props("color=primary")
 
-            # ── Card 2: Live Command Bar & Streaming Terminal Log ─────
+            # ── Card 2: Benchmark Runner (YAML + Live Telemetry) ──────
+            repo_root_path = resolve_repo_root()
+            preset_files = _list_local_configs(repo_root_path)
+            initial_preset = preset_files[0] if preset_files else None
+            initial_yaml = ""
+            if initial_preset is not None:
+                try:
+                    initial_yaml = (repo_root_path / "configs" / initial_preset).read_text(
+                        encoding="utf-8"
+                    )
+                except OSError:
+                    initial_yaml = ""
+
+            with ui.element("section").classes("tactile-card"):
+                with ui.element("div").classes("card-header-row"):
+                    ui.html(
+                        '<h2 class="config-section-title">'
+                        '<span class="material-icons" aria-hidden="true">speed</span>'
+                        "Benchmark Runner"
+                        "</h2>"
+                    )
+                    bench_stage_pill = (
+                        ui.label("● Idle")
+                        .classes("save-indicator")
+                        .props('role="status" aria-live="polite"')
+                    )
+
+                with ui.element("div").classes("benchmark-toolbar"):
+                    with ui.element("div").classes("field-stack benchmark-preset-wrap"):
+                        ui.html(
+                            '<label for="bench-preset-select" class="field-label">'
+                            "Preset Config (configs/*.yaml)"
+                            "</label>"
+                        )
+                        preset_select = (
+                            ui.select(
+                                options=preset_files,
+                                value=initial_preset,
+                                with_input=False,
+                            )
+                            .props('outlined dense input-id="bench-preset-select"')
+                            .classes("w-full")
+                        )
+
+                    with ui.element("div").classes("command-buttons-group"):
+                        async def handle_yaml_upload(event: Any) -> None:
+                            try:
+                                raw_name = str(getattr(event.file, "name", "") or "config.yaml")
+                                fname = Path(raw_name.replace("\\", "/")).name
+                                if Path(fname).suffix.lower() not in (".yaml", ".yml"):
+                                    raise ValueError("Please upload a .yaml or .yml file.")
+                                raw_bytes = await event.file.read()
+                                text = raw_bytes.decode("utf-8")
+                                yaml_editor.set_value(text)
+                                bench_feedback.set_text(f"Loaded uploaded config: {fname}")
+                                bench_feedback.classes(replace="connection-feedback positive")
+                            except Exception as exc:
+                                bench_feedback.set_text(f"Upload failed: {exc}")
+                                bench_feedback.classes(replace="connection-feedback error")
+                            finally:
+                                yaml_uploader.reset()
+
+                        yaml_uploader = (
+                            ui.upload(
+                                label="Upload YAML",
+                                auto_upload=True,
+                                on_upload=handle_yaml_upload,
+                            )
+                            .props("accept=.yaml,.yml")
+                            .style("display:none")
+                        )
+                        yaml_file_input = (
+                            ui.element("input")
+                            .props('type="file" accept=".yaml,.yml"')
+                            .style("display:none")
+                        )
+                        yaml_file_input.on(
+                            "change",
+                            js_handler=(
+                                f"(e) => {{ const inp = e.target; const u = getElement({yaml_uploader.id}); "
+                                f"if (u && u.$refs.qRef && inp.files.length) {{ u.$refs.qRef.addFiles(Array.from(inp.files)); }} "
+                                f"inp.value = ''; }}"
+                            ),
+                        )
+                        upload_yaml_btn = (
+                            ui.button("Upload YAML", icon="upload_file")
+                            .props("outline")
+                            .on("click", js_handler=f"() => getHtmlElement({yaml_file_input.id}).click()")
+                        )
+                        run_bench_btn = ui.button("Run Benchmark", icon="play_arrow").props("color=primary")
+                        stop_bench_btn = ui.button("Stop", icon="stop").props("outline color=negative")
+
+                with ui.element("div").classes("field-stack"):
+                    ui.html(
+                        '<label for="yaml-config-editor" class="field-label">'
+                        "Active Benchmark YAML (uploaded to .onedge_active_config.yaml on run)"
+                        "</label>"
+                    )
+                    yaml_editor = (
+                        ui.textarea(value=initial_yaml)
+                        .props(
+                            'outlined input-id="yaml-config-editor" '
+                            'spellcheck="false" autocomplete="off"'
+                        )
+                        .classes("w-full yaml-editor-textarea")
+                    )
+
+                with ui.element("div").classes("benchmark-progress-wrap"):
+                    with ui.element("div").classes("benchmark-progress-header"):
+                        bench_feedback = (
+                            ui.label("Select or upload a YAML config, then click Run Benchmark.")
+                            .classes("connection-feedback")
+                            .props('role="status" aria-live="polite"')
+                        )
+                        bench_pct_label = ui.label("0%").classes("benchmark-pct-label")
+                    bench_progress_bar = (
+                        ui.linear_progress(value=0.0, show_value=False)
+                        .props("rounded size=8px color=primary")
+                        .classes("w-full")
+                    )
+
+                with ui.element("div").classes("telemetry-strip"):
+                    with ui.element("div").classes("telemetry-tile"):
+                        ui.label("Live FPS").classes("telemetry-tile-label")
+                        live_fps_val = ui.label("—").classes("telemetry-tile-value")
+                    with ui.element("div").classes("telemetry-tile"):
+                        ui.label("Temp (°C)").classes("telemetry-tile-label")
+                        live_temp_val = ui.label("—").classes("telemetry-tile-value")
+                    with ui.element("div").classes("telemetry-tile"):
+                        ui.label("Power (W)").classes("telemetry-tile-label")
+                        live_power_val = ui.label("—").classes("telemetry-tile-value")
+
+                with ui.element("div").classes("summary-card") as summary_card:
+                    ui.html(
+                        '<div class="config-section-title" style="margin-bottom:4px;">'
+                        '<span class="material-icons" aria-hidden="true">task_alt</span>'
+                        "Run Summary"
+                        "</div>"
+                    )
+                    with ui.element("div").classes("summary-grid"):
+                        with ui.element("div").classes("summary-metric"):
+                            ui.label("Latency (p50 / p95 / p99)").classes("summary-metric-label")
+                            sum_latency_val = ui.label("—").classes("summary-metric-value")
+                        with ui.element("div").classes("summary-metric"):
+                            ui.label("Soak FPS").classes("summary-metric-label")
+                            sum_soak_val = ui.label("—").classes("summary-metric-value")
+                        with ui.element("div").classes("summary-metric"):
+                            ui.label("Accuracy").classes("summary-metric-label")
+                            sum_accuracy_val = ui.label("—").classes("summary-metric-value")
+                    sum_saved_path_lbl = ui.label("").classes("summary-saved-path")
+                summary_card.set_visibility(False)
+
+            # ── Card 3: Live Command Bar & Streaming Terminal Log ─────
             with ui.element("section").classes("tactile-card"):
                 with ui.element("div").classes("card-header-row"):
                     ui.html(
@@ -362,13 +552,53 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 stream_state["force_bottom"] = False
             autoscroll_log_textarea(ui, terminal_output, text, force_bottom=force_bottom)
 
+        def flush_benchmark_ui() -> None:
+            with buffer_lock:
+                if not stream_state["bench_dirty"]:
+                    return
+                stage_text = str(stream_state["bench_stage"])
+                stage_cls = str(stream_state["bench_stage_cls"])
+                pct = float(stream_state["bench_pct"])
+                fps_txt = str(stream_state["bench_fps"])
+                temp_txt = str(stream_state["bench_temp"])
+                power_txt = str(stream_state["bench_power"])
+                stream_state["bench_dirty"] = False
+
+            bench_stage_pill.set_text(stage_text)
+            bench_stage_pill.classes(replace=stage_cls)
+            bench_progress_bar.set_value(max(0.0, min(1.0, pct / 100.0)))
+            bench_pct_label.set_text(f"{pct:.0f}%")
+            live_fps_val.set_text(fps_txt)
+            live_temp_val.set_text(temp_txt)
+            live_power_val.set_text(power_txt)
+
+        def _update_sync_badge_from_result(sync_info: dict[str, Any] | None) -> None:
+            if not sync_info:
+                stream_state["sync_text"] = "Not synced"
+                stream_state["sync_cls"] = "save-indicator"
+                return
+            short_hash = str(sync_info.get("hash") or "")[:7]
+            if sync_info.get("synced"):
+                stream_state["sync_text"] = f"Synced: {short_hash}"
+                stream_state["sync_cls"] = "save-indicator saved"
+            else:
+                stream_state["sync_text"] = f"Up to date ({short_hash})"
+                stream_state["sync_cls"] = "save-indicator saved"
+
         def sync_ui_state() -> None:
             connected = session.is_connected
             running = session.is_running
             connecting = bool(stream_state["connecting"])
+            syncing = bool(stream_state["syncing"])
+            bootstrapping = bool(stream_state["bootstrapping"])
+            benchmarking = bool(stream_state["benchmarking"])
+            busy = connecting or syncing or bootstrapping or benchmarking or running
 
             if connecting:
                 badge_text = "● Connecting…"
+                badge_cls = "save-indicator saving"
+            elif syncing:
+                badge_text = "● Syncing…"
                 badge_cls = "save-indicator saving"
             elif connected:
                 badge_text = f"● {session.target_label}"
@@ -379,63 +609,90 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
             header_conn_badge.set_text(badge_text)
             header_conn_badge.classes(replace=badge_cls)
-            card_conn_pill.set_text("● Connected" if connected else badge_text)
+            card_conn_pill.set_text("● Connected" if (connected and not syncing) else badge_text)
             card_conn_pill.classes(replace=badge_cls)
-            cwd_pill.set_text(f"cwd: {session.remote_dir}")
+            sync_badge.set_text(str(stream_state["sync_text"]))
+            sync_badge.classes(replace=str(stream_state["sync_cls"]))
+            cwd_pill.set_text(f"cwd: {session.repo_path}")
 
-            connect_btn.set_enabled(not connecting and not running)
+            connect_btn.set_enabled(not busy)
             connect_btn.set_text("Reconnect" if connected else "Connect")
-            disconnect_btn.set_enabled(connected and not connecting)
+            disconnect_btn.set_enabled(connected and not connecting and not syncing)
+            resync_btn.set_enabled(connected and not busy)
+            setup_env_btn.set_enabled(connected and not busy)
 
-            host_input.set_enabled(not connecting and not running)
-            port_input.set_enabled(not connecting and not running)
-            user_input.set_enabled(not connecting and not running)
-            password_input.set_enabled(not connecting and not running)
-            key_input.set_enabled(not connecting and not running)
-            remote_dir_input.set_enabled(not connecting and not running)
+            host_input.set_enabled(not busy)
+            port_input.set_enabled(not busy)
+            user_input.set_enabled(not busy)
+            password_input.set_enabled(not busy)
+            key_input.set_enabled(not busy)
+            remote_dir_input.set_enabled(not busy)
 
-            run_btn.set_enabled(connected and not running and not connecting)
+            run_bench_btn.set_enabled(connected and not busy)
+            stop_bench_btn.set_visibility(benchmarking or running)
+            stop_bench_btn.set_enabled(benchmarking or running)
+            preset_select.set_enabled(not busy)
+            upload_yaml_btn.set_enabled(not busy)
+
+            run_btn.set_enabled(connected and not busy)
             cancel_btn.set_visibility(running)
             cancel_btn.set_enabled(running)
 
         def sync_remote_dir_from_field() -> bool:
-            raw_dir = str(remote_dir_input.value or "").strip() or "~/OnEdge"
+            raw_dir = str(remote_dir_input.value or "").strip() or DEFAULT_REMOTE_REPO_PATH
             try:
                 session.set_remote_dir(raw_dir)
-                cwd_pill.set_text(f"cwd: {session.remote_dir}")
+                cwd_pill.set_text(f"cwd: {session.repo_path}")
                 return True
             except ValueError as exc:
-                conn_feedback.set_text(f"Invalid Remote OnEdge Directory: {exc}")
+                conn_feedback.set_text(f"Invalid Remote Path: {exc}")
                 conn_feedback.classes(replace="connection-feedback error")
                 return False
 
         remote_dir_input.on("blur", lambda _e: sync_remote_dir_from_field())
 
+        def _emit_sync_status(msg: str) -> None:
+            append_log_line(f"[sync] {msg}", force_bottom=True)
+
         async def handle_connect() -> None:
-            if stream_state["connecting"] or session.is_running:
+            if stream_state["connecting"] or stream_state["syncing"] or session.is_running:
                 return
-            host = str(host_input.value or "").strip()
-            if not host:
-                conn_feedback.set_text("Enter the target board Host / IP address to connect.")
+            raw_host = str(host_input.value or "").strip()
+            if not raw_host:
+                conn_feedback.set_text("Enter the target board SSH host or user@host to connect.")
                 conn_feedback.classes(replace="connection-feedback error")
                 host_input.run_method("focus")
                 return
 
             try:
-                port = int(port_input.value or 22)
+                default_p = int(port_input.value or 22)
             except (TypeError, ValueError):
                 conn_feedback.set_text("SSH Port must be a valid integer between 1 and 65535.")
                 conn_feedback.classes(replace="connection-feedback error")
                 port_input.run_method("focus")
                 return
 
-            username = str(user_input.value or "").strip() or "root"
+            default_u = str(user_input.value or "").strip() or "root"
+            try:
+                username, host, port = parse_ssh_target(
+                    raw_host,
+                    default_username=default_u,
+                    default_port=default_p,
+                )
+            except ValueError as exc:
+                conn_feedback.set_text(str(exc))
+                conn_feedback.classes(replace="connection-feedback error")
+                host_input.run_method("focus")
+                return
+
             password = str(password_input.value or "")
             key_path = str(key_input.value or "").strip() or None
-            remote_dir = str(remote_dir_input.value or "").strip() or "~/OnEdge"
+            remote_dir = str(remote_dir_input.value or "").strip() or DEFAULT_REMOTE_REPO_PATH
 
             stream_state["connecting"] = True
-            conn_feedback.set_text(f"Connecting to {username}@{host}:{port}…")
+            stream_state["sync_text"] = "Syncing…"
+            stream_state["sync_cls"] = "save-indicator saving"
+            conn_feedback.set_text(f"Connecting to {username}@{host}:{port} and syncing runtime…")
             conn_feedback.classes(replace="connection-feedback")
             sync_ui_state()
 
@@ -448,18 +705,24 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                     key_filename=key_path,
                     remote_dir=remote_dir,
                 )
-                await run.io_bound(session.connect, cfg)
+                sync_info = await run.io_bound(
+                    lambda: session.connect(cfg, auto_sync=True, on_status=_emit_sync_status)
+                )
+                _update_sync_badge_from_result(sync_info)
+                remote_dir_input.set_value(session.repo_path)
                 conn_feedback.set_text(
-                    f"Connected to {session.target_label} — ready in {session.remote_dir}."
+                    f"Connected to {session.target_label} — workspace {session.repo_path}."
                 )
                 conn_feedback.classes(replace="connection-feedback positive")
                 append_log_line(
-                    f"[ssh] Connected to {session.target_label} (remote_dir={session.remote_dir})",
+                    f"[ssh] Connected to {session.target_label} (repo_path={session.repo_path})",
                     force_bottom=True,
                 )
                 flush_terminal_log()
                 cmd_input.run_method("focus")
             except (SSHError, ValueError, OSError) as exc:
+                stream_state["sync_text"] = "Sync failed" if session.is_connected else "Not synced"
+                stream_state["sync_cls"] = "save-indicator missing" if session.is_connected else "save-indicator"
                 conn_feedback.set_text(str(exc))
                 conn_feedback.classes(replace="connection-feedback error")
                 append_log_line(f"[ssh] Connection error: {exc}", force_bottom=True)
@@ -468,9 +731,272 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 stream_state["connecting"] = False
                 sync_ui_state()
 
+        async def handle_resync() -> None:
+            if not session.is_connected or stream_state["syncing"] or session.is_running:
+                return
+            if not sync_remote_dir_from_field():
+                return
+            stream_state["syncing"] = True
+            stream_state["sync_text"] = "Syncing…"
+            stream_state["sync_cls"] = "save-indicator saving"
+            sync_ui_state()
+            try:
+                sync_info = await run.io_bound(
+                    lambda: session.sync_runtime(force=True, on_status=_emit_sync_status)
+                )
+                _update_sync_badge_from_result(sync_info)
+                conn_feedback.set_text(
+                    f"Re-synced runtime ({str(sync_info.get('hash', ''))[:7]}) to {session.repo_path}."
+                )
+                conn_feedback.classes(replace="connection-feedback positive")
+            except (SSHError, ValueError, OSError) as exc:
+                stream_state["sync_text"] = "Sync failed"
+                stream_state["sync_cls"] = "save-indicator missing"
+                conn_feedback.set_text(f"Re-sync failed: {exc}")
+                conn_feedback.classes(replace="connection-feedback error")
+                append_log_line(f"[sync] Error: {exc}", force_bottom=True)
+            finally:
+                stream_state["syncing"] = False
+                flush_terminal_log()
+                sync_ui_state()
+
+        async def handle_setup_env() -> None:
+            if not session.is_connected or stream_state["bootstrapping"] or session.is_running:
+                return
+            stream_state["bootstrapping"] = True
+            exec_status_pill.set_text("● Setting up env…")
+            exec_status_pill.classes(replace="save-indicator saving")
+            append_log_line(f"\n[env] Bootstrapping .venv in {session.repo_path}...", force_bottom=True)
+            flush_terminal_log()
+            sync_ui_state()
+            try:
+                code = await run.io_bound(
+                    lambda: session.bootstrap_env(on_line=lambda _s, chunk: append_log_chunk(chunk))
+                )
+                flush_terminal_log()
+                if code == 0:
+                    exec_status_pill.set_text("● Env ready")
+                    exec_status_pill.classes(replace="save-indicator saved")
+                    append_log_line("[env] Remote .venv setup complete.", force_bottom=True)
+                else:
+                    exec_status_pill.set_text(f"▲ Env exit {code}")
+                    exec_status_pill.classes(replace="save-indicator missing")
+                    append_log_line(
+                        f"[env] Setup exited with status {code}. "
+                        "On air-gapped boards, ensure system Python has required packages.",
+                        force_bottom=True,
+                    )
+            except (SSHError, ValueError, OSError) as exc:
+                exec_status_pill.set_text("▲ Env error")
+                exec_status_pill.classes(replace="save-indicator missing")
+                append_log_line(f"[env] Error: {exc}", force_bottom=True)
+            finally:
+                stream_state["bootstrapping"] = False
+                flush_terminal_log()
+                sync_ui_state()
+
+        def handle_preset_change(event: Any) -> None:
+            selected = getattr(event, "value", None) or preset_select.value
+            if not selected:
+                return
+            cfg_path = resolve_repo_root() / "configs" / str(selected)
+            if cfg_path.is_file():
+                yaml_editor.set_value(cfg_path.read_text(encoding="utf-8"))
+                bench_feedback.set_text(f"Loaded preset: configs/{selected}")
+                bench_feedback.classes(replace="connection-feedback")
+
+        preset_select.on_value_change(handle_preset_change)
+
+        async def handle_run_benchmark() -> None:
+            if not session.is_connected:
+                bench_feedback.set_text("Connect to a remote board before running a benchmark.")
+                bench_feedback.classes(replace="connection-feedback error")
+                return
+            if session.is_running or stream_state["benchmarking"]:
+                return
+
+            yaml_text = str(yaml_editor.value or "")
+            if not yaml_text.strip():
+                bench_feedback.set_text("YAML config editor is empty. Select or upload a config first.")
+                bench_feedback.classes(replace="connection-feedback error")
+                return
+
+            stream_state["benchmarking"] = True
+            stream_state["complete_event"] = None
+            stream_state["bench_error"] = None
+            with buffer_lock:
+                stream_state["bench_stage"] = "● Starting…"
+                stream_state["bench_stage_cls"] = "save-indicator saving"
+                stream_state["bench_pct"] = 0.0
+                stream_state["bench_fps"] = "—"
+                stream_state["bench_temp"] = "—"
+                stream_state["bench_power"] = "—"
+                stream_state["bench_dirty"] = True
+            summary_card.set_visibility(False)
+            bench_feedback.set_text("Uploading config and starting remote benchmark…")
+            bench_feedback.classes(replace="connection-feedback")
+            flush_benchmark_ui()
+            sync_ui_state()
+
+            line_buffer = {"rem": ""}
+
+            def _on_bench_chunk(chunk: str) -> None:
+                text = line_buffer["rem"] + chunk.replace("\r\n", "\n")
+                parts = text.split("\n")
+                line_buffer["rem"] = parts.pop()
+                for line in parts:
+                    _process_bench_line(line)
+
+            def _process_bench_line(line: str) -> None:
+                evt = parse_event_line(line)
+                if evt is None:
+                    append_log_line(line, force_bottom=True)
+                    return
+
+                etype = evt.get("type")
+                with buffer_lock:
+                    if etype == "start":
+                        stream_state["bench_stage"] = "● Running"
+                        stream_state["bench_stage_cls"] = "save-indicator saving"
+                    elif etype == "stage":
+                        st = str(evt.get("stage") or "").capitalize()
+                        status = evt.get("status")
+                        if status == "started":
+                            stream_state["bench_stage"] = f"● {st}"
+                            stream_state["bench_stage_cls"] = "save-indicator saving"
+                            stream_state["bench_pct"] = 0.0
+                        elif status == "done":
+                            stream_state["bench_pct"] = 100.0
+                    elif etype == "progress":
+                        st = str(evt.get("stage") or "").capitalize()
+                        stream_state["bench_stage"] = f"● {st}"
+                        stream_state["bench_stage_cls"] = "save-indicator saving"
+                        stream_state["bench_pct"] = float(evt.get("pct") or 0.0)
+                        fps_v = evt.get("fps")
+                        temp_v = evt.get("temp_c")
+                        power_v = evt.get("power_w")
+                        stream_state["bench_fps"] = f"{float(fps_v):.1f}" if fps_v is not None else "—"
+                        stream_state["bench_temp"] = f"{float(temp_v):.1f}" if temp_v is not None else "—"
+                        stream_state["bench_power"] = f"{float(power_v):.2f}" if power_v is not None else "—"
+                    elif etype == "complete":
+                        stream_state["complete_event"] = evt
+                        stream_state["bench_stage"] = "● Done"
+                        stream_state["bench_stage_cls"] = "save-indicator saved"
+                        stream_state["bench_pct"] = 100.0
+                    elif etype == "error":
+                        stream_state["bench_error"] = str(evt.get("message") or "Benchmark failed")
+                        stream_state["bench_stage"] = "▲ Error"
+                        stream_state["bench_stage_cls"] = "save-indicator missing"
+                    stream_state["bench_dirty"] = True
+
+            try:
+                await run.io_bound(
+                    lambda: session.upload_text(yaml_text, ".onedge_active_config.yaml")
+                )
+                python_bin = await run.io_bound(session.detect_python_bin)
+                cmd = f"{python_bin} main.py --config .onedge_active_config.yaml --stream-json"
+                append_log_line(f"\n[{session.target_label} {session.repo_path}]$ {cmd}", force_bottom=True)
+                flush_terminal_log()
+
+                result = await run.io_bound(
+                    lambda: session.stream_command(
+                        cmd,
+                        remote_dir=session.repo_path,
+                        on_output=_on_bench_chunk,
+                    )
+                )
+                if line_buffer["rem"].strip():
+                    _process_bench_line(line_buffer["rem"])
+                    line_buffer["rem"] = ""
+                flush_terminal_log()
+                flush_benchmark_ui()
+
+                comp = stream_state["complete_event"]
+                if result.cancelled:
+                    with buffer_lock:
+                        stream_state["bench_stage"] = "▲ Cancelled"
+                        stream_state["bench_stage_cls"] = "save-indicator warning"
+                        stream_state["bench_dirty"] = True
+                    flush_benchmark_ui()
+                    bench_feedback.set_text("Benchmark cancelled by user.")
+                    bench_feedback.classes(replace="connection-feedback")
+                    append_log_line("[bench] Cancelled by user.", force_bottom=True)
+                elif comp is not None:
+                    run_id = str(comp.get("run_id") or "")
+                    remote_report = str(comp.get("report_path") or "")
+                    local_dir = resolve_repo_root() / "results" / run_id
+                    saved_local: Path | None = None
+                    if remote_report:
+                        saved_local = await run.io_bound(
+                            lambda: session.download_file(remote_report, local_dir / "report.json")
+                        )
+                        remote_cfg = str(PurePosixPath(remote_report).parent / "resolved_config.yaml")
+                        try:
+                            await run.io_bound(
+                                lambda: session.download_file(remote_cfg, local_dir / "resolved_config.yaml")
+                            )
+                        except Exception:
+                            pass
+
+                    summary = comp.get("summary") or {}
+                    p50 = summary.get("latency_p50_ms")
+                    p95 = summary.get("latency_p95_ms")
+                    p99 = summary.get("latency_p99_ms")
+                    if p50 is not None:
+                        sum_latency_val.set_text(f"{p50:.2f} / {p95:.2f} / {p99:.2f} ms")
+                    else:
+                        sum_latency_val.set_text("—")
+
+                    soak_fps = summary.get("soak_fps")
+                    sum_soak_val.set_text(f"{soak_fps:.2f} FPS" if soak_fps is not None else "—")
+
+                    acc = summary.get("accuracy")
+                    if isinstance(acc, dict) and acc:
+                        acc_parts = [f"{k}={v:.3f}" for k, v in list(acc.items())[:3]]
+                        sum_accuracy_val.set_text(", ".join(acc_parts))
+                    else:
+                        sum_accuracy_val.set_text("—")
+
+                    if saved_local is not None:
+                        sum_saved_path_lbl.set_text(f"Saved locally: results/{run_id}/report.json")
+                        append_log_line(
+                            f"[sftp] Downloaded report to results/{run_id}/report.json",
+                            force_bottom=True,
+                        )
+                    else:
+                        sum_saved_path_lbl.set_text(f"Completed run: {run_id}")
+
+                    summary_card.set_visibility(True)
+                    bench_feedback.set_text(f"Benchmark complete ({run_id}).")
+                    bench_feedback.classes(replace="connection-feedback positive")
+                else:
+                    err_msg = stream_state["bench_error"] or f"Benchmark exited with status {result.exit_code}."
+                    with buffer_lock:
+                        stream_state["bench_stage"] = "▲ Error"
+                        stream_state["bench_stage_cls"] = "save-indicator missing"
+                        stream_state["bench_dirty"] = True
+                    flush_benchmark_ui()
+                    bench_feedback.set_text(err_msg)
+                    bench_feedback.classes(replace="connection-feedback error")
+            except (SSHError, ValueError, OSError) as exc:
+                with buffer_lock:
+                    stream_state["bench_stage"] = "▲ Error"
+                    stream_state["bench_stage_cls"] = "save-indicator missing"
+                    stream_state["bench_dirty"] = True
+                flush_benchmark_ui()
+                bench_feedback.set_text(str(exc))
+                bench_feedback.classes(replace="connection-feedback error")
+                append_log_line(f"[bench] Error: {exc}", force_bottom=True)
+            finally:
+                stream_state["benchmarking"] = False
+                flush_terminal_log()
+                sync_ui_state()
+
         async def handle_disconnect() -> None:
             target = session.target_label
             await run.io_bound(session.disconnect)
+            stream_state["sync_text"] = "Not synced"
+            stream_state["sync_cls"] = "save-indicator"
             conn_feedback.set_text("Disconnected from remote board.")
             conn_feedback.classes(replace="connection-feedback")
             exec_status_pill.set_text("● Idle")
@@ -588,7 +1114,11 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 await handle_run_command()
 
         connect_btn.on("click", handle_connect)
+        resync_btn.on("click", handle_resync)
+        setup_env_btn.on("click", handle_setup_env)
         disconnect_btn.on("click", handle_disconnect)
+        run_bench_btn.on("click", handle_run_benchmark)
+        stop_bench_btn.on("click", handle_cancel_command)
         run_btn.on("click", handle_run_command)
         cancel_btn.on("click", handle_cancel_command)
         clear_btn.on("click", handle_clear_log)
@@ -600,8 +1130,12 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
         cmd_input.on("keydown.up.prevent", handle_history_up)
         cmd_input.on("keydown.down.prevent", handle_history_down)
 
+        def _tick_ui() -> None:
+            flush_terminal_log()
+            flush_benchmark_ui()
+
         sync_ui_state()
-        ui.timer(0.08, flush_terminal_log)
+        ui.timer(0.08, _tick_ui)
         ui.timer(2.0, sync_ui_state)
 
 

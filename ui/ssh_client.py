@@ -9,14 +9,20 @@ from __future__ import annotations
 import codecs
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from pathlib import Path
+import io
+import json
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import threading
 import time
 from typing import Any
 
+from ui.sync import build_runtime_archive, compute_runtime_hash, resolve_repo_root
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+DEFAULT_REMOTE_REPO_PATH = "~/.onedge_runner"
+EVENT_PREFIX = "@@ONEDGE_EVENT@@"
 
 
 class SSHError(RuntimeError):
@@ -40,7 +46,7 @@ class SSHConnectionConfig:
     username: str = "root"
     password: str | None = None
     key_filename: str | None = None
-    remote_dir: str = "~/OnEdge"
+    remote_dir: str = DEFAULT_REMOTE_REPO_PATH
     timeout: float = 10.0
     allow_agent: bool = True
     look_for_keys: bool = True
@@ -78,6 +84,46 @@ def _validate_remote_dir(remote_dir: str) -> str:
     return cleaned
 
 
+def parse_ssh_target(
+    target: str,
+    *,
+    default_username: str = "root",
+    default_port: int = 22,
+) -> tuple[str, str, int]:
+    """Parse `host`, `user@host`, or `user@host:port` into `(username, host, port)`."""
+    raw = str(target or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError("SSH target must be a non-empty hostname, IP, or user@host[:port]")
+
+    username = default_username
+    host_port = raw
+    if "@" in raw:
+        user_part, host_port = raw.split("@", 1)
+        if not user_part.strip():
+            raise ValueError(f"Invalid SSH target {target!r}: empty username")
+        username = user_part.strip()
+
+    port = default_port
+    host = host_port
+    if ":" in host_port and not host_port.startswith("["):
+        host_part, port_part = host_port.rsplit(":", 1)
+        if not host_part.strip():
+            raise ValueError(f"Invalid SSH target {target!r}: empty host")
+        try:
+            port = int(port_part)
+        except ValueError as exc:
+            raise ValueError(f"Invalid SSH port in target {target!r}") from exc
+        host = host_part.strip()
+    elif host_port.startswith("[") and "]:" in host_port:
+        host_part, port_part = host_port[1:].split("]:", 1)
+        host = host_part.strip()
+        port = int(port_part)
+
+    if not host:
+        raise ValueError(f"Invalid SSH target {target!r}: empty host")
+    return username, host, port
+
+
 def format_remote_dir_expr(remote_dir: str) -> str:
     """Format a remote directory path for POSIX `sh` while preserving `~` expansion."""
     cleaned = _validate_remote_dir(remote_dir)
@@ -102,6 +148,23 @@ def build_remote_shell_command(command: str, remote_dir: str | None = None) -> s
         lines.append(f"cd {dir_expr} || exit 1")
     lines.append(command)
     return "\n".join(lines)
+
+
+def parse_event_line(line: str) -> dict[str, Any] | None:
+    """Parse a `@@ONEDGE_EVENT@@{...}` stdout line into a dict, or return None."""
+    if not isinstance(line, str):
+        return None
+    stripped = line.strip()
+    if not stripped.startswith(EVENT_PREFIX):
+        return None
+    raw_json = stripped[len(EVENT_PREFIX) :].strip()
+    if not raw_json:
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 class TerminalStreamBuffer:
@@ -182,7 +245,9 @@ class SSHSession:
         self._cancel_event = threading.Event()
         self._client: Any = None
         self._config: SSHConnectionConfig | None = None
-        self._default_remote_dir: str = "~/OnEdge"
+        self._default_remote_dir: str = DEFAULT_REMOTE_REPO_PATH
+        self._resolved_repo_path: str = DEFAULT_REMOTE_REPO_PATH
+        self._last_sync_info: dict[str, Any] | None = None
         self._active_channel: Any = None
         self._running: bool = False
 
@@ -217,11 +282,20 @@ class SSHSession:
             return self._config
 
     @property
-    def remote_dir(self) -> str:
+    def repo_path(self) -> str:
+        """Resolved remote workspace path on the board."""
         with self._lock:
-            if self._config is not None:
-                return self._config.remote_dir
-            return self._default_remote_dir
+            return self._resolved_repo_path
+
+    @property
+    def remote_dir(self) -> str:
+        """Alias for `repo_path`."""
+        return self.repo_path
+
+    @property
+    def last_sync_info(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_sync_info) if self._last_sync_info is not None else None
 
     @property
     def target_label(self) -> str:
@@ -235,6 +309,7 @@ class SSHSession:
         cleaned = _validate_remote_dir(remote_dir)
         with self._lock:
             self._default_remote_dir = cleaned
+            self._resolved_repo_path = cleaned
             if self._config is not None:
                 self._config = SSHConnectionConfig(
                     host=self._config.host,
@@ -251,12 +326,32 @@ class SSHSession:
 
     def _normalize_config(
         self,
-        config: SSHConnectionConfig | None,
+        config: SSHConnectionConfig | str | None,
         kwargs: dict[str, Any],
     ) -> SSHConnectionConfig:
-        if config is not None and kwargs:
-            raise ValueError("Pass either an SSHConnectionConfig or keyword arguments, not both")
-        raw = config if config is not None else SSHConnectionConfig(**kwargs)
+        if isinstance(config, SSHConnectionConfig):
+            if kwargs:
+                raise ValueError("Pass either an SSHConnectionConfig or keyword arguments, not both")
+            raw = config
+        elif isinstance(config, str):
+            username_default = str(kwargs.pop("username", "root") or "root")
+            port_default = int(kwargs.pop("port", 22) or 22)
+            username, host, port = parse_ssh_target(
+                config,
+                default_username=username_default,
+                default_port=port_default,
+            )
+            if "repo_path" in kwargs and "remote_dir" not in kwargs:
+                kwargs["remote_dir"] = kwargs.pop("repo_path")
+            else:
+                kwargs.pop("repo_path", None)
+            raw = SSHConnectionConfig(host=host, port=port, username=username, **kwargs)
+        else:
+            if "repo_path" in kwargs and "remote_dir" not in kwargs:
+                kwargs["remote_dir"] = kwargs.pop("repo_path")
+            else:
+                kwargs.pop("repo_path", None)
+            raw = SSHConnectionConfig(**kwargs)
 
         host = str(raw.host or "").strip()
         if not host or any(ch.isspace() for ch in host):
@@ -276,7 +371,6 @@ class SSHSession:
 
         password = raw.password
         if password == "":
-            # Normalize blank UI password field to None unless explicitly needed
             password = None
 
         remote_dir = _validate_remote_dir(raw.remote_dir)
@@ -305,8 +399,91 @@ class SSHSession:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         return client
 
-    def connect(self, config: SSHConnectionConfig | None = None, **kwargs: Any) -> None:
-        """Open an SSH connection to the target board."""
+    def _exec_simple(self, client: Any, command: str) -> tuple[int | None, str]:
+        """Execute a short housekeeping command directly on the SSH transport."""
+        transport = client.get_transport() if hasattr(client, "get_transport") else None
+        if transport is None or not transport.is_active():
+            raise SSHConnectionError("SSH transport is not active.")
+        channel = transport.open_session()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        chunks: list[str] = []
+        exit_code: int | None = None
+        try:
+            channel.set_combine_stderr(True)
+            channel.exec_command(command)
+            while True:
+                emitted = False
+                while channel.recv_ready():
+                    raw = channel.recv(4096)
+                    if not raw:
+                        break
+                    emitted = True
+                    text = decoder.decode(raw, final=False)
+                    if text:
+                        chunks.append(text)
+                if channel.exit_status_ready():
+                    while channel.recv_ready():
+                        raw = channel.recv(4096)
+                        if not raw:
+                            break
+                        text = decoder.decode(raw, final=False)
+                        if text:
+                            chunks.append(text)
+                    exit_code = int(channel.recv_exit_status())
+                    break
+                if getattr(channel, "closed", False):
+                    break
+                if not emitted:
+                    time.sleep(self._poll_interval_s)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                chunks.append(tail)
+        finally:
+            try:
+                channel.close()
+            except Exception:
+                pass
+        return exit_code, "".join(chunks)
+
+    def _resolve_and_prepare_remote_dir(
+        self,
+        client: Any,
+        requested_dir: str,
+        on_status: Callable[[str], None] | None = None,
+    ) -> str:
+        """Expand leading `~` against remote `$HOME` and ensure the directory exists."""
+        resolved = requested_dir
+        if requested_dir == "~" or requested_dir.startswith("~/"):
+            code, out = self._exec_simple(client, 'printf "%s\\n" "$HOME"')
+            remote_home = out.strip().splitlines()[-1].strip() if out.strip() else ""
+            if code in (0, None) and remote_home.startswith("/"):
+                remote_home = remote_home.rstrip("/") or "/"
+                if requested_dir == "~":
+                    resolved = remote_home
+                else:
+                    subpath = requested_dir[2:].lstrip("/")
+                    resolved = f"{remote_home}/{subpath}" if subpath else remote_home
+
+        dir_expr = format_remote_dir_expr(resolved)
+        code, out = self._exec_simple(client, f"mkdir -p {dir_expr}")
+        if code not in (0, None):
+            raise SSHConnectionError(
+                f"Failed to prepare remote workspace '{resolved}': {out.strip() or f'exit {code}'}"
+            )
+        if on_status is not None:
+            on_status(f"Workspace ready at {resolved}")
+        return resolved
+
+    def connect(
+        self,
+        config: SSHConnectionConfig | str | None = None,
+        *,
+        auto_sync: bool = True,
+        repo_root: Path | str | None = None,
+        on_status: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Open an SSH connection, prepare `repo_path`, and optionally auto-sync runtime."""
         cfg = self._normalize_config(config, kwargs)
         self.disconnect()
 
@@ -329,8 +506,6 @@ class SSHSession:
         try:
             client.connect(**connect_kwargs)
         except Exception as exc:
-            # Embedded Yocto / Dropbear boards often allow passwordless `root` via auth_none
-            # or empty-password auth when no SSH keys/passwords are configured.
             if cfg.password is None and cfg.key_filename is None:
                 if self._try_passwordless_fallback(client, cfg):
                     exc = None  # type: ignore[assignment]
@@ -356,10 +531,42 @@ class SSHSession:
         if cfg.keepalive_s > 0 and hasattr(transport, "set_keepalive"):
             transport.set_keepalive(cfg.keepalive_s)
 
+        try:
+            resolved_dir = self._resolve_and_prepare_remote_dir(
+                client,
+                cfg.remote_dir,
+                on_status=on_status,
+            )
+        except Exception:
+            try:
+                client.close()
+            except Exception:
+                pass
+            raise
+
+        resolved_cfg = SSHConnectionConfig(
+            host=cfg.host,
+            port=cfg.port,
+            username=cfg.username,
+            password=cfg.password,
+            key_filename=cfg.key_filename,
+            remote_dir=resolved_dir,
+            timeout=cfg.timeout,
+            allow_agent=cfg.allow_agent,
+            look_for_keys=cfg.look_for_keys,
+            keepalive_s=cfg.keepalive_s,
+        )
+
         with self._lock:
             self._client = client
-            self._config = cfg
-            self._default_remote_dir = cfg.remote_dir
+            self._config = resolved_cfg
+            self._default_remote_dir = resolved_dir
+            self._resolved_repo_path = resolved_dir
+            self._last_sync_info = None
+
+        if auto_sync:
+            return self.sync_runtime(repo_root=repo_root, force=False, on_status=on_status)
+        return None
 
     @staticmethod
     def _try_passwordless_fallback(client: Any, cfg: SSHConnectionConfig) -> bool:
@@ -398,6 +605,7 @@ class SSHSession:
             client = self._client
             self._client = None
             self._config = None
+            self._last_sync_info = None
         if client is not None:
             try:
                 client.close()
@@ -415,6 +623,208 @@ class SSHSession:
         except Exception as exc:
             raise SSHConnectionError(f"Failed to open SFTP session: {exc}") from exc
 
+    def sync_runtime(
+        self,
+        repo_root: Path | str | None = None,
+        *,
+        force: bool = False,
+        on_status: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Sync lightweight runtime files to `self.repo_path` over SFTP when missing or changed."""
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+            if self._running:
+                raise SSHCommandRunningError(
+                    "Cannot sync while a remote command is running."
+                )
+            client = self._client
+            remote_path = self._resolved_repo_path
+
+        root = resolve_repo_root(repo_root)
+        local_hash = compute_runtime_hash(root)
+        short_hash = local_hash[:7]
+
+        dir_expr = format_remote_dir_expr(remote_path)
+        hash_file_expr = format_remote_dir_expr(f"{remote_path.rstrip('/')}/.onedge_sync_hash")
+        _code, out = self._exec_simple(client, f"cat {hash_file_expr} 2>/dev/null || true")
+        remote_hash = out.strip().splitlines()[-1].strip() if out.strip() else ""
+
+        if not force and remote_hash == local_hash:
+            if on_status is not None:
+                on_status(f"Runtime already up to date ({short_hash}) — skipped upload.")
+            info = {"synced": False, "hash": local_hash, "remote_path": remote_path}
+            with self._lock:
+                self._last_sync_info = info
+            return info
+
+        if on_status is not None:
+            on_status(f"Packing runtime files from {root}...")
+
+        archive_bytes, local_hash, file_count = build_runtime_archive(root)
+        size_kb = len(archive_bytes) / 1024.0
+        remote_tar_path = f"{remote_path.rstrip('/')}/.onedge_sync.tar.gz"
+        tar_expr = format_remote_dir_expr(remote_tar_path)
+
+        if on_status is not None:
+            on_status(f"Uploading {file_count} files ({size_kb:.1f} KB) to {remote_path}...")
+
+        sftp = self.open_sftp()
+        try:
+            if hasattr(sftp, "putfo"):
+                sftp.putfo(io.BytesIO(archive_bytes), remote_tar_path)
+            else:
+                with sftp.open(remote_tar_path, "wb") as remote_file:
+                    remote_file.write(archive_bytes)
+        finally:
+            if hasattr(sftp, "close"):
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+
+        extract_cmd = (
+            f"mkdir -p {dir_expr} && "
+            f"tar -xzf {tar_expr} -C {dir_expr} && "
+            f"rm -f {tar_expr} && "
+            f"printf '%s\\n' {shlex.quote(local_hash)} > {hash_file_expr}"
+        )
+        code, extract_out = self._exec_simple(client, extract_cmd)
+        if code not in (0, None):
+            raise SSHError(
+                f"Failed to extract runtime on board: {extract_out.strip() or f'exit {code}'}"
+            )
+
+        if on_status is not None:
+            on_status(
+                f"Synced {file_count} files ({size_kb:.1f} KB, hash {short_hash}) to {remote_path}."
+            )
+
+        info = {
+            "synced": True,
+            "hash": local_hash,
+            "file_count": file_count,
+            "bytes": len(archive_bytes),
+            "remote_path": remote_path,
+        }
+        with self._lock:
+            self._last_sync_info = info
+        return info
+
+    def bootstrap_env(
+        self,
+        on_line: Callable[[str, str], None] | None = None,
+    ) -> int:
+        """Create `.venv --system-site-packages` if missing and editable-install OnEdge on the board."""
+        bootstrap_cmd = (
+            "if [ ! -d .venv ]; then "
+            "echo '[env] Creating .venv (--system-site-packages)...' && "
+            "python3 -m venv --system-site-packages .venv || exit $?; "
+            "fi; "
+            "echo '[env] Installing OnEdge package into .venv...'; "
+            ".venv/bin/python -m pip install --no-deps --no-build-isolation -e . "
+            "|| .venv/bin/python -m pip install -e ."
+        )
+
+        def _forward_chunk(chunk: str) -> None:
+            if on_line is not None and chunk:
+                on_line("stdout", chunk)
+
+        result = self.stream_command(
+            bootstrap_cmd,
+            remote_dir=self.repo_path,
+            on_output=_forward_chunk,
+            combine_stderr=True,
+        )
+        return int(result.exit_code) if result.exit_code is not None else 1
+
+    def _resolve_remote_subpath(self, remote_path: str) -> str:
+        cleaned = _validate_remote_dir(remote_path)
+        if cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/"):
+            return cleaned
+        base = self.repo_path.rstrip("/") or "/"
+        rel = cleaned.lstrip("/")
+        return f"{base}/{rel}" if base != "/" else f"/{rel}"
+
+    def upload_text(self, content: str, remote_rel_path: str) -> str:
+        """Upload UTF-8 `content` to `<self.repo_path>/<remote_rel_path>` via SFTP."""
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+            client = self._client
+
+        target_path = self._resolve_remote_subpath(remote_rel_path)
+        parent_dir = str(PurePosixPath(target_path).parent)
+        if parent_dir and parent_dir != ".":
+            parent_expr = format_remote_dir_expr(parent_dir)
+            code, out = self._exec_simple(client, f"mkdir -p {parent_expr}")
+            if code not in (0, None):
+                raise SSHError(
+                    f"Failed to create remote directory '{parent_dir}': {out.strip() or f'exit {code}'}"
+                )
+
+        payload = content.encode("utf-8")
+        sftp = self.open_sftp()
+        try:
+            if hasattr(sftp, "putfo"):
+                sftp.putfo(io.BytesIO(payload), target_path)
+            else:
+                with sftp.open(target_path, "wb") as remote_file:
+                    remote_file.write(payload)
+        finally:
+            if hasattr(sftp, "close"):
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+        return target_path
+
+    def download_file(self, remote_path: str, local_path: Path | str) -> Path:
+        """Download `remote_path` (relative to `self.repo_path` if not absolute) to `local_path`."""
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+
+        resolved_remote = self._resolve_remote_subpath(remote_path)
+        dest = Path(local_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        sftp = self.open_sftp()
+        try:
+            if hasattr(sftp, "get"):
+                sftp.get(resolved_remote, str(dest))
+            elif hasattr(sftp, "getfo"):
+                with dest.open("wb") as fh:
+                    sftp.getfo(resolved_remote, fh)
+            else:
+                with sftp.open(resolved_remote, "rb") as remote_file:
+                    dest.write_bytes(remote_file.read())
+        finally:
+            if hasattr(sftp, "close"):
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+        return dest
+
+    def detect_python_bin(self) -> str:
+        """Return `.venv/bin/python` if present in `self.repo_path`, else `python3`."""
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+            client = self._client
+            remote_path = self._resolved_repo_path
+
+        venv_python = f"{remote_path.rstrip('/')}/.venv/bin/python"
+        venv_expr = format_remote_dir_expr(venv_python)
+        code, out = self._exec_simple(
+            client,
+            f"if [ -x {venv_expr} ]; then echo venv; else echo system; fi",
+        )
+        if code in (0, None) and out.strip().splitlines()[-1:] == ["venv"]:
+            return ".venv/bin/python"
+        return "python3"
+
     def cancel_command(self) -> bool:
         """Interrupt and close the currently running remote command, if any."""
         with self._lock:
@@ -423,8 +833,6 @@ class SSHSession:
             self._cancel_event.set()
             channel = self._active_channel
 
-        # Send Ctrl-C first (effective when PTY is active), then INT signal, then close channel
-        # so Dropbear and OpenSSH processes terminate and blocking reads wake up immediately.
         for action in (
             lambda: channel.send(b"\x03"),
             lambda: channel.send_signal("INT"),
@@ -457,7 +865,7 @@ class SSHSession:
             effective_dir = (
                 _validate_remote_dir(remote_dir)
                 if remote_dir is not None
-                else (self._config.remote_dir if self._config is not None else self._default_remote_dir)
+                else self._resolved_repo_path
             )
             full_cmd = build_remote_shell_command(command, effective_dir)
             transport = self._client.get_transport()
@@ -506,7 +914,6 @@ class SSHSession:
                     break
 
                 if channel.exit_status_ready():
-                    # Drain any trailing bytes still queued in the channel buffers
                     while channel.recv_ready():
                         raw = channel.recv(chunk_size)
                         if not raw:
@@ -564,7 +971,7 @@ class SSHSession:
             effective_dir = (
                 _validate_remote_dir(remote_dir)
                 if remote_dir is not None
-                else (self._config.remote_dir if self._config is not None else self._default_remote_dir)
+                else self._resolved_repo_path
             )
             full_cmd = build_remote_shell_command(command, effective_dir)
             transport = self._client.get_transport()
@@ -663,6 +1070,8 @@ class SSHSession:
 
 __all__ = [
     "CommandResult",
+    "DEFAULT_REMOTE_REPO_PATH",
+    "EVENT_PREFIX",
     "SSHCommandRunningError",
     "SSHConnectionConfig",
     "SSHConnectionError",
@@ -671,4 +1080,6 @@ __all__ = [
     "TerminalStreamBuffer",
     "build_remote_shell_command",
     "format_remote_dir_expr",
+    "parse_event_line",
+    "parse_ssh_target",
 ]

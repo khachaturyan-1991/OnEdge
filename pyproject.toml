@@ -47,6 +47,7 @@ vision = [
 ui = [
     "nicegui>=2.0",
     "paramiko>=3.4",
+    "opentelemetry-api>=1.44.0,<1.46.0",
 ]
 
 # Convenience extra for all PyPI-installable edge/benchmark dependencies
