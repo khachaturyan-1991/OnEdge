@@ -2,7 +2,6 @@ run_name: mobilenetv2_imagenet
 
 model:
   path: models/mobilenetv2.onnx
-  input_layout: NCHW
 
 processing:
   name: mobilenetv2

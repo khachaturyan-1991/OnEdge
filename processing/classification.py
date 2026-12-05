@@ -9,6 +9,8 @@ from processing.processing_core import ProcessingCore
 
 class MobilenetV2(ProcessingCore):
 
+    output_layout: str | None = "NCHW"
+
     def __init__(self, config: dict):
         super().__init__()
 

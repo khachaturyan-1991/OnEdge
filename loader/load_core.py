@@ -14,6 +14,30 @@ from typing_extensions import Self, final
 from processing.processing_core import EmptyProcessing, ProcessingCore
 
 _VALID_LAYOUTS = ("NCHW", "NHWC")
+_CHANNEL_DIMS = (1, 3, 4)
+
+
+def _infer_layout_from_shape(shape: Any) -> str | None:
+    """Infer 'NCHW' or 'NHWC' from a 3D or 4D tensor shape, or return None if ambiguous."""
+    if isinstance(shape, (str, bytes)) or not isinstance(shape, Sequence):
+        return None
+    if len(shape) == 4:
+        dims = (shape[1], shape[2], shape[3])
+    elif len(shape) == 3:
+        dims = (shape[0], shape[1], shape[2])
+    else:
+        return None
+
+    for dim in dims:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+            return None
+
+    d0, _d1, d2 = dims
+    if d0 in _CHANNEL_DIMS and d2 not in _CHANNEL_DIMS:
+        return "NCHW"
+    if d2 in _CHANNEL_DIMS and d0 not in _CHANNEL_DIMS:
+        return "NHWC"
+    return None
 
 
 def _validate_layout(value: Any, field_name: str) -> str | None:
@@ -82,17 +106,19 @@ class LoadCore(ABC):
         self.config: dict[str, Any] = self._load_config(config_path)
         self.input_details: dict[str, Any] = {}
         self.output_details: dict[str, Any] = {}
-        self._source_input_layout: str | None = _validate_layout(
+        self._config_input_layout: str | None = _validate_layout(
             self.config.get("input_layout"), "input_layout"
         )
-        target_override = _validate_layout(
+        self._config_target_input_layout: str | None = _validate_layout(
             self.config.get("target_input_layout"), "target_input_layout"
         )
         default_target = _validate_layout(
             self.default_input_layout, "default_input_layout"
         )
         self._target_input_layout: str | None = (
-            target_override if target_override is not None else default_target
+            self._config_target_input_layout
+            if self._config_target_input_layout is not None
+            else default_target
         )
         self._output_order: tuple[str, ...] | None = _validate_output_order(
             self.config.get("output_order")
@@ -102,6 +128,13 @@ class LoadCore(ABC):
             self.processing: ProcessingCore = EmptyProcessing()
         else:
             self.processing: ProcessingCore = processing(self.config) or EmptyProcessing()
+        if self._config_input_layout is not None:
+            self._source_input_layout: str | None = self._config_input_layout
+        else:
+            self._source_input_layout = _validate_layout(
+                getattr(self.processing, "output_layout", None),
+                "processing.output_layout",
+            )
         self._state: ModelState = ModelState.CREATED
 
     @final
@@ -118,8 +151,16 @@ class LoadCore(ABC):
 
         self._load_model()
         self._load_io_details()
+        self._resolve_input_layout()
         self._prepare_output_order()
         self._state = ModelState.LOADED
+
+    def _resolve_input_layout(self) -> None:
+        if self._config_target_input_layout is None and self.input_details:
+            first_shape = next(iter(self.input_details.values()))
+            inferred = _infer_layout_from_shape(first_shape)
+            if inferred is not None:
+                self._target_input_layout = inferred
 
     def _prepare_output_order(self) -> None:
         if self._output_order is None:

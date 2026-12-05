@@ -17,7 +17,12 @@ except ModuleNotFoundError:
 
     sys.modules["typing_extensions"] = typing  # type: ignore[assignment]
 
-from loader.load_core import InferenceResult, LoadCore, ModelState  # noqa: E402
+from loader.load_core import (  # noqa: E402
+    InferenceResult,
+    LoadCore,
+    ModelState,
+    _infer_layout_from_shape,
+)
 from loader.backends.qualcomm import LoadQCOM  # noqa: E402
 from processing.processing_core import ProcessingCore  # noqa: E402
 
@@ -63,6 +68,10 @@ class _MockBackend(LoadCore):
 class _NHWCNoBatchBackend(_MockBackend):
     default_input_layout = "NHWC"
     expects_batch_dim = False
+
+    def _load_io_details(self) -> None:
+        self.input_details = {"input": (2, 2, 3)}
+        self.output_details = dict(self._native_outputs)
 
 
 class _NCHWBackend(_MockBackend):
@@ -420,6 +429,121 @@ class TestLoadCoreContextAndBenchmark(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "CLOSED"):
             backend.run_with_details(x)
+
+
+class _NCHWEmittingProcessing(ProcessingCore):
+    output_layout: str | None = "NCHW"
+
+    def preprocess(self, x: Any) -> Any:
+        return x
+
+    def postprocess(self, x: Any) -> Any:
+        return x
+
+
+class TestAutoLayoutInference(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _write_config(self, extra: dict[str, Any] | None = None) -> str:
+        cfg: dict[str, Any] = {"model_path": "model.bin"}
+        if extra:
+            cfg.update(extra)
+        p = self.tmp_path / "cfg.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(p)
+
+    def test_infer_layout_from_shape_cases(self) -> None:
+        self.assertEqual(_infer_layout_from_shape((1, 3, 640, 640)), "NCHW")
+        self.assertEqual(_infer_layout_from_shape((None, 3, 224, 224)), "NCHW")
+        self.assertEqual(_infer_layout_from_shape((-1, 1, 28, 28)), "NCHW")
+        self.assertEqual(_infer_layout_from_shape(("batch", 4, 128, 128)), "NCHW")
+        self.assertEqual(_infer_layout_from_shape((3, 640, 640)), "NCHW")
+
+        self.assertEqual(_infer_layout_from_shape((1, 640, 640, 3)), "NHWC")
+        self.assertEqual(_infer_layout_from_shape((None, 224, 224, 3)), "NHWC")
+        self.assertEqual(_infer_layout_from_shape((-1, 28, 28, 1)), "NHWC")
+        self.assertEqual(_infer_layout_from_shape(("batch", 128, 128, 4)), "NHWC")
+        self.assertEqual(_infer_layout_from_shape((640, 640, 3)), "NHWC")
+
+        self.assertIsNone(_infer_layout_from_shape((1, 3, 3, 3)))
+        self.assertIsNone(_infer_layout_from_shape((1, 16, 16, 16)))
+        self.assertIsNone(_infer_layout_from_shape((1, 512)))
+        self.assertIsNone(_infer_layout_from_shape((1, 3, -1, 640)))
+        self.assertIsNone(_infer_layout_from_shape((1, 2, 3, 4, 5)))
+
+    def test_auto_transposes_without_config_layout_fields(self) -> None:
+        cfg_path = self._write_config()
+
+        class _NHWCHailoLike(_MockBackend):
+            default_input_layout = None
+            expects_batch_dim = False
+
+            def _load_io_details(self) -> None:
+                self.input_details = {"input": (640, 640, 3)}
+                self.output_details = dict(self._native_outputs)
+
+        backend = _NHWCHailoLike(cfg_path, processing=_NCHWEmittingProcessing)
+        with backend:
+            x_nchw = np.zeros((1, 3, 640, 640), dtype=np.uint8)
+            backend.run(x_nchw)
+            self.assertEqual(backend.last_infer_input.shape, (640, 640, 3))
+
+    def test_inferred_layout_overrides_default_input_layout(self) -> None:
+        cfg_path = self._write_config()
+
+        # Even if default_input_layout is "NCHW" (like ONNX), an NHWC input_details wins
+        class _NHWCOnnxLike(_MockBackend):
+            default_input_layout = "NCHW"
+            expects_batch_dim = True
+
+            def _load_io_details(self) -> None:
+                self.input_details = {"images": (1, 640, 640, 3)}
+                self.output_details = dict(self._native_outputs)
+
+        backend = _NHWCOnnxLike(cfg_path, processing=_NCHWEmittingProcessing)
+        with backend:
+            x_nchw = np.zeros((1, 3, 640, 640), dtype=np.float32)
+            backend.run(x_nchw)
+            self.assertEqual(backend.last_infer_input.shape, (1, 640, 640, 3))
+
+    def test_empty_processing_never_auto_transposes(self) -> None:
+        cfg_path = self._write_config()
+
+        class _NHWCModel(_MockBackend):
+            default_input_layout = "NHWC"
+
+            def _load_io_details(self) -> None:
+                self.input_details = {"images": (1, 640, 640, 3)}
+                self.output_details = dict(self._native_outputs)
+
+        backend = _NHWCModel(cfg_path, processing=None)
+        with backend:
+            raw = np.zeros((1, 3, 10, 12), dtype=np.float32)
+            backend.run(raw)
+            self.assertEqual(backend.last_infer_input.shape, (1, 3, 10, 12))
+
+    def test_explicit_config_overrides_processing_and_inferred_layout(self) -> None:
+        cfg_path = self._write_config(
+            {"input_layout": "NHWC", "target_input_layout": "NCHW"}
+        )
+
+        class _NHWCModel(_MockBackend):
+            default_input_layout = "NHWC"
+
+            def _load_io_details(self) -> None:
+                self.input_details = {"images": (1, 640, 640, 3)}
+                self.output_details = dict(self._native_outputs)
+
+        backend = _NHWCModel(cfg_path, processing=_NCHWEmittingProcessing)
+        with backend:
+            x_nhwc = np.zeros((1, 8, 10, 3), dtype=np.float32)
+            backend.run(x_nhwc)
+            self.assertEqual(backend.last_infer_input.shape, (1, 3, 8, 10))
 
 
 if __name__ == "__main__":

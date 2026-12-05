@@ -233,6 +233,8 @@ def _rescale_xyxy_boxes(
 class YoloV7(ProcessingCore):
     """Vendor-agnostic pure-NumPy YOLOv7 pre/postprocessing."""
 
+    output_layout: str | None = "NCHW"
+
     def __init__(self, config: dict | None = None) -> None:
         super().__init__(config)
         cfg = config or {}
@@ -443,6 +445,8 @@ YoloV7_ONNX = YoloV7
 
 class YoloV8(ProcessingCore):
 
+    output_layout: str | None = "NHWC"
+
     def __init__(self, config: dict | None = None):
         super().__init__()
         self.image_size = config["processing"]["image_size"][:2]
@@ -498,6 +502,7 @@ class YoloV8(ProcessingCore):
 class YoloV8Pose(EmptyProcessing):
     """Decode the single-class YOLOv8 pose export with two XY keypoints."""
 
+    output_layout: str | None = None
     OUTPUT_SHAPE = (1, 9, 8400)
 
     def __init__(self, config: dict):
@@ -535,6 +540,8 @@ class YoloV8Pose(EmptyProcessing):
 
 class HailoNms(ProcessingCore):
     """Pre/post-processing for Hailo `.hef` models with on-chip `HAILO NMS BY CLASS`."""
+
+    output_layout: str | None = "NCHW"
 
     def __init__(self, config: dict | None = None) -> None:
         super().__init__(config)

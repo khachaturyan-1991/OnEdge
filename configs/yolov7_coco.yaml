@@ -2,7 +2,6 @@ run_name: yolov7_coco
 
 model:
   path: models/yolov7.onnx
-  input_layout: NCHW
 
 processing:
   name: yolov7
