@@ -144,6 +144,29 @@ dataset:
         self.assertEqual(spec["extras"], ["coco"])
         self.assertEqual(spec["packages"], ["opencv-python-headless"])
 
+    def test_market_reid_adds_opencv(self) -> None:
+        yaml_text = """
+run_name: hailo_reid
+model:
+  path: models/repvgg_reid.hef
+processing:
+  name: none
+dataset:
+  format: market_reid
+"""
+        spec = resolve_required_deps(yaml_text)
+        self.assertEqual(
+            spec["imports"],
+            [
+                ("yaml", None),
+                ("numpy", None),
+                ("tqdm", None),
+                ("cv2", "opencv-python-headless"),
+            ],
+        )
+        self.assertEqual(spec["extras"], [])
+        self.assertEqual(spec["packages"], ["opencv-python-headless"])
+
     def test_onnx_model_adds_onnxruntime(self) -> None:
         yaml_text = """
 run_name: onnx_test

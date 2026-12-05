@@ -679,10 +679,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             with inspector_view:
                 with ui.element("section").classes("tactile-card"):
                     with ui.element("div").classes("card-header-row"):
-                        ui.html(
+                        insp_header_html = ui.html(
                             '<h2 class="config-section-title">'
                             '<span class="material-icons" aria-hidden="true">biotech</span>'
-                            "COCO Failure Inspector"
+                            "Failure Inspector"
                             "</h2>"
                         )
                         with ui.element("div").classes("command-buttons-group"):
@@ -702,21 +702,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
                     insp_summary_strip = ui.element("div").classes("inspector-summary-strip")
 
-                    with ui.element("div").classes("command-buttons-group").style("margin-bottom: 12px;"):
-                        filter_buttons: dict[str, Any] = {}
-                        for fkey, flabel in (
-                            ("all", "All"),
-                            ("cls", "Wrong Class"),
-                            ("loc", "Bad BBox"),
-                            ("fn", "Missed"),
-                            ("fp", "False Positives"),
-                        ):
-                            btn = ui.button(flabel).props(
-                                "color=primary" if fkey == "all" else "outline"
-                            )
-                            filter_buttons[fkey] = btn
+                    insp_filter_bar = ui.element("div").classes("command-buttons-group").style("margin-bottom: 12px;")
+                    filter_buttons: dict[str, Any] = {}
 
-                    with ui.element("div").classes("inspector-controls-row"):
+                    with ui.element("div").classes("inspector-controls-row") as inspector_controls_row:
                         with ui.element("div").classes("command-buttons-group"):
                             chk_gt = ui.checkbox("Ground Truth", value=True)
                             chk_err = ui.checkbox("Errors", value=True)
@@ -729,18 +718,52 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         with ui.element("div"):
                             insp_canvas_html = ui.html(
                                 '<div style="padding:32px; color:var(--text-secondary);">'
-                                "Select a run with failure samples to inspect bounding boxes."
+                                "Select a run with failure samples to inspect predictions."
                                 "</div>"
                             )
                             insp_thumb_strip = ui.element("div").classes("inspector-thumb-strip")
                         with ui.element("div"):
-                            ui.html(
+                            insp_details_title_html = ui.html(
                                 '<div class="config-section-title" style="margin-bottom:8px;">'
                                 '<span class="material-icons" aria-hidden="true">list_alt</span>'
                                 "Detections &amp; Errors"
                                 "</div>"
                             )
                             insp_details_container = ui.element("div").classes("inspector-details-list")
+
+            def _rebuild_filter_buttons(is_reid: bool) -> None:
+                specs = (
+                    (
+                        ("all", "All"),
+                        ("rank1_miss", "Rank-1 Miss"),
+                        ("low_ap", "Low AP"),
+                        ("distractor_hit", "Distractor Hit"),
+                    )
+                    if is_reid
+                    else (
+                        ("all", "All"),
+                        ("cls", "Wrong Class"),
+                        ("loc", "Bad BBox"),
+                        ("fn", "Missed"),
+                        ("fp", "False Positives"),
+                    )
+                )
+                valid_keys = {k for k, _ in specs}
+                if inspector_state["filter"] not in valid_keys:
+                    inspector_state["filter"] = "all"
+                active_key = str(inspector_state["filter"])
+
+                insp_filter_bar.clear()
+                filter_buttons.clear()
+                with insp_filter_bar:
+                    for fkey, flabel in specs:
+                        btn = ui.button(flabel).props(
+                            "color=primary" if fkey == active_key else "outline"
+                        )
+                        btn.on("click", lambda _e, key=fkey: _apply_inspector_filter(key))
+                        filter_buttons[fkey] = btn
+
+            _rebuild_filter_buttons(False)
 
             def _render_inspector_svg() -> None:
                 samples = inspector_state["filtered_samples"]
@@ -762,12 +785,53 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 sample = samples[idx]
                 run_id = str(inspector_state["selected_run"] or "")
                 fname = str(sample.get("file_name") or "")
+                img_url = f"/api/runs/{quote(run_id, safe='')}/samples/{quote(fname, safe='')}"
+                doc = inspector_state.get("doc") or {}
+                is_reid = doc.get("task") == "market_reid"
+
+                if is_reid:
+                    insp_canvas_html.set_content(
+                        f'<div class="inspector-canvas-box">'
+                        f'<img src="{html.escape(img_url)}" alt="{html.escape(fname)}" />'
+                        f"</div>"
+                    )
+                    insp_details_container.clear()
+                    q_info = sample.get("query") or {}
+                    q_ap = float(sample.get("ap", 0.0))
+                    with insp_details_container:
+                        ui.label(
+                            f"Query: {q_info.get('file_name', fname)} — "
+                            f"ID:{q_info.get('pid', '?')} C{q_info.get('cam_id', '?')} | AP {q_ap:.3f}"
+                        ).classes("inspector-detail-item").style(
+                            "cursor:default; border-left:3px solid var(--accent);"
+                        )
+                        for entry in sample.get("top_k") or []:
+                            rank = int(entry.get("rank", 0))
+                            score = float(entry.get("score", 0.0))
+                            pid = entry.get("pid", "?")
+                            cam = entry.get("cam_id", "?")
+                            g_fname = str(entry.get("file_name") or "")
+                            if entry.get("match"):
+                                tag = "MATCH"
+                                border_col = "#34d399"
+                            elif entry.get("is_distractor"):
+                                tag = "DISTRACTOR"
+                                border_col = "#e879f9"
+                            else:
+                                tag = "MISS"
+                                border_col = "#f87171"
+                            ui.label(
+                                f"#{rank} ID:{pid} C{cam} — sim {score:.3f} [{tag}] ({g_fname})"
+                            ).classes("inspector-detail-item").style(
+                                f"cursor:default; border-left:3px solid {border_col};"
+                            )
+                    return
+
                 w = max(1, int(sample.get("width") or 640))
                 h = max(1, int(sample.get("height") or 480))
                 min_score = float(inspector_state["min_score"])
                 highlight = inspector_state["highlight"]
 
-                img_url = f"/api/runs/{quote(run_id, safe='')}/samples/{quote(fname, safe='')}"
                 stroke_base = max(2.0, min(w, h) / 260.0)
                 font_px = max(11, int(round(min(w, h) / 42)))
 
@@ -912,17 +976,24 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 samples = inspector_state["filtered_samples"]
                 run_id = str(inspector_state["selected_run"] or "")
                 active_idx = int(inspector_state["sample_idx"])
+                is_reid = (inspector_state.get("doc") or {}).get("task") == "market_reid"
+                img_style = ' style="object-position: left center;"' if is_reid else ""
                 with insp_thumb_strip:
                     for s_idx, s in enumerate(samples):
                         fname = str(s.get("file_name") or "")
                         img_url = f"/api/runs/{quote(run_id, safe='')}/samples/{quote(fname, safe='')}"
                         errs = ",".join(s.get("primary_errors") or []) or "ok"
+                        if is_reid:
+                            q_info = s.get("query") or {}
+                            thumb_lbl = f"Q#{s.get('image_id')} ID:{q_info.get('pid', '?')} ({errs})"
+                        else:
+                            thumb_lbl = f"#{s.get('image_id')} ({errs})"
                         cls_name = "inspector-thumb-btn active" if s_idx == active_idx else "inspector-thumb-btn"
                         with ui.element("button").classes(cls_name).on(
                             "click", lambda _e, i=s_idx: _select_inspector_sample(i)
                         ):
-                            ui.html(f'<img src="{html.escape(img_url)}" alt="{html.escape(fname)}" />')
-                            ui.label(f"#{s.get('image_id')} ({errs})").style(
+                            ui.html(f'<img src="{html.escape(img_url)}" alt="{html.escape(fname)}"{img_style} />')
+                            ui.label(thumb_lbl).style(
                                 "font-size:0.68rem; color:var(--text-secondary);"
                             )
 
@@ -965,6 +1036,20 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 insp_summary_strip.clear()
                 if not run_id:
                     inspector_state["doc"] = None
+                    _rebuild_filter_buttons(False)
+                    inspector_controls_row.set_visibility(True)
+                    insp_header_html.set_content(
+                        '<h2 class="config-section-title">'
+                        '<span class="material-icons" aria-hidden="true">biotech</span>'
+                        "Failure Inspector"
+                        "</h2>"
+                    )
+                    insp_details_title_html.set_content(
+                        '<div class="config-section-title" style="margin-bottom:8px;">'
+                        '<span class="material-icons" aria-hidden="true">list_alt</span>'
+                        "Detections &amp; Errors"
+                        "</div>"
+                    )
                     _apply_inspector_filter()
                     return
                 results_root = resolve_repo_root() / "results"
@@ -973,11 +1058,32 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                     doc = json.loads((run_dir / "failures.json").read_text(encoding="utf-8"))
                 except Exception:
                     inspector_state["doc"] = None
+                    _rebuild_filter_buttons(False)
+                    inspector_controls_row.set_visibility(True)
                     _apply_inspector_filter()
                     return
 
                 inspector_state["doc"] = doc
-                if doc.get("score_threshold") is not None:
+                is_reid = doc.get("task") == "market_reid"
+                _rebuild_filter_buttons(is_reid)
+                inspector_controls_row.set_visibility(not is_reid)
+
+                header_title = "Re-ID Failure Inspector" if is_reid else "COCO Failure Inspector"
+                insp_header_html.set_content(
+                    '<h2 class="config-section-title">'
+                    '<span class="material-icons" aria-hidden="true">biotech</span>'
+                    f"{header_title}"
+                    "</h2>"
+                )
+                details_title = "Top-K Ranking &amp; Matches" if is_reid else "Detections &amp; Errors"
+                insp_details_title_html.set_content(
+                    '<div class="config-section-title" style="margin-bottom:8px;">'
+                    '<span class="material-icons" aria-hidden="true">list_alt</span>'
+                    f"{details_title}"
+                    "</div>"
+                )
+
+                if not is_reid and doc.get("score_threshold") is not None:
                     val = float(doc["score_threshold"])
                     inspector_state["min_score"] = val
                     insp_score_slider.set_value(val)
@@ -985,10 +1091,15 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
                 summary = doc.get("summary") or {}
                 with insp_summary_strip:
-                    ui.label(f"Wrong Class (cls): {summary.get('total_cls', 0)}").classes("err-pill err-pill--cls")
-                    ui.label(f"Bad BBox (loc): {summary.get('total_loc', 0)}").classes("err-pill err-pill--loc")
-                    ui.label(f"Missed (fn): {summary.get('total_fn', 0)}").classes("err-pill err-pill--fn")
-                    ui.label(f"False Positive (fp): {summary.get('total_fp', 0)}").classes("err-pill err-pill--fp")
+                    if is_reid:
+                        ui.label(f"Rank-1 Miss: {summary.get('total_rank1_miss', 0)}").classes("err-pill err-pill--fp")
+                        ui.label(f"Low AP: {summary.get('total_low_ap', 0)}").classes("err-pill err-pill--loc")
+                        ui.label(f"Distractor Hit: {summary.get('total_distractor_hit', 0)}").classes("err-pill err-pill--cls")
+                    else:
+                        ui.label(f"Wrong Class (cls): {summary.get('total_cls', 0)}").classes("err-pill err-pill--cls")
+                        ui.label(f"Bad BBox (loc): {summary.get('total_loc', 0)}").classes("err-pill err-pill--loc")
+                        ui.label(f"Missed (fn): {summary.get('total_fn', 0)}").classes("err-pill err-pill--fn")
+                        ui.label(f"False Positive (fp): {summary.get('total_fp', 0)}").classes("err-pill err-pill--fp")
                 _apply_inspector_filter()
 
             def refresh_inspector_runs(preferred_run_id: str | None = None) -> None:
@@ -1018,8 +1129,6 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                     )
                 ),
             )
-            for fk, fb in filter_buttons.items():
-                fb.on("click", lambda _e, key=fk: _apply_inspector_filter(key))
 
             def _on_overlay_toggle() -> None:
                 inspector_state["show_gt"] = bool(chk_gt.value)
@@ -1513,7 +1622,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
                     acc = summary.get("accuracy")
                     if isinstance(acc, dict) and acc:
-                        acc_parts = [f"{k}={v:.3f}" for k, v in list(acc.items())[:3]]
+                        metric_items = [
+                            (k, v) for k, v in acc.items() if not str(k).startswith("num_")
+                        ] or list(acc.items())
+                        acc_parts = [f"{k}={v:.3f}" for k, v in metric_items[:4]]
                         sum_accuracy_val.set_text(", ".join(acc_parts))
                     else:
                         sum_accuracy_val.set_text("—")

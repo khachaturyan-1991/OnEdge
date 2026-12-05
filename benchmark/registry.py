@@ -5,10 +5,12 @@ from typing import Any, Callable
 from benchmark.config import BenchmarkConfig
 from benchmark.core import BenchmarkCore, SyntheticBenchmark
 from benchmark.tasks.detection_coco import DetectionCocoBenchmark
+from benchmark.tasks.market_reid import MarketReidBenchmark
 
 _BENCHMARK_REGISTRY: dict[str, type[BenchmarkCore]] = {
     "synthetic": SyntheticBenchmark,
     "coco_detection": DetectionCocoBenchmark,
+    "market_reid": MarketReidBenchmark,
 }
 
 

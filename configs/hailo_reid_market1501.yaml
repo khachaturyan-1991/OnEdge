@@ -1,0 +1,28 @@
+run_name: hailo_reid_market1501
+
+model:
+  path: /home/ruben/repvgg_a0_person_reid_512.hef
+
+processing:
+  name: reid
+
+dataset:
+  format: market_reid
+  params:
+    root_dir: /home/ruben/Market-1501-v15.09.15
+    max_queries: 100
+
+benchmark:
+  modes: [latency, soak, accuracy]
+  warmup_runs: 10
+  latency_runs: 100
+  soak_duration_s: 30.0
+  seed: 42
+
+telemetry:
+  enabled: true
+  source: auto
+  interval_ms: 500
+
+output:
+  dir: ./results

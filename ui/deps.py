@@ -35,6 +35,8 @@ def resolve_required_deps(yaml_text: str) -> dict[str, Any]:
     if dataset_format == "coco_detection":
         _add("pycocotools", ".[coco]")
         _add("cv2", "opencv-python-headless")
+    elif dataset_format == "market_reid":
+        _add("cv2", "opencv-python-headless")
 
     processing_cfg = cfg.get("processing") if isinstance(cfg.get("processing"), dict) else {}
     processing_name = str(processing_cfg.get("name") or "").strip().lower()

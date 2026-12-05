@@ -15,6 +15,8 @@ _PROCESSING_IMPORTS: dict[str, tuple[str, str]] = {
     "yolov8_pose": ("processing.detection", "YoloV8Pose"),
     "yolov8pose": ("processing.detection", "YoloV8Pose"),
     "hailo_nms": ("processing.detection", "HailoNms"),
+    "reid": ("processing.reid", "ReidEmbedding"),
+    "market_reid": ("processing.reid", "ReidEmbedding"),
 }
 
 
