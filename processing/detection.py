@@ -547,6 +547,7 @@ class HailoNms(ProcessingCore):
 
         self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
         self.score_threshold: float = float(params.get("score_threshold", 0.2))
+        self.num_classes: int = int(params.get("num_classes", 80))
         self.letterbox: bool = bool(params.get("letterbox", True))
         self.pad_value: int = int(params.get("pad_value", 114))
         self.input_normalized_in_model: bool = bool(
@@ -568,8 +569,27 @@ class HailoNms(ProcessingCore):
         arr = np.transpose(arr, (2, 0, 1))
         return np.ascontiguousarray(arr[None, ...])
 
-    @staticmethod
-    def _unpack_class_detections(outputs: Any) -> list[np.ndarray]:
+    def _unpack_packed_1d(self, flat: np.ndarray) -> list[np.ndarray]:
+        """Unpack HailoRT 1D `HAILO_NMS_BY_CLASS` buffer `[count_0, y1, x1, y2, x2, score, ...]`."""
+        per_class: list[np.ndarray] = []
+        idx = 0
+        total_len = int(flat.shape[0])
+        for _class_id in range(self.num_classes):
+            if idx >= total_len:
+                break
+            count = int(round(float(flat[idx])))
+            idx += 1
+            if count < 0 or idx + count * 5 > total_len:
+                break
+            if count == 0:
+                per_class.append(np.empty((0, 5), dtype=np.float32))
+            else:
+                det = flat[idx : idx + count * 5].reshape(count, 5)
+                per_class.append(det)
+                idx += count * 5
+        return per_class
+
+    def _unpack_class_detections(self, outputs: Any) -> list[np.ndarray]:
         """Normalize Hailo `HAILO NMS BY CLASS` outputs into a per-class list of `(K, 5)` arrays."""
         if isinstance(outputs, dict):
             if len(outputs) == 1:
@@ -584,13 +604,17 @@ class HailoNms(ProcessingCore):
                 return []
             if len(outputs) == 1:
                 inner = outputs[0]
-                if isinstance(inner, (list, tuple)):
-                    outputs = inner
-                elif isinstance(inner, np.ndarray) and inner.ndim >= 3:
+                if isinstance(inner, (list, tuple)) or (
+                    isinstance(inner, np.ndarray) and inner.ndim >= 1
+                ):
                     outputs = inner
 
         if isinstance(outputs, np.ndarray):
             arr = np.asarray(outputs, dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim == 1:
+                return self._unpack_packed_1d(arr)
             if arr.ndim == 4 and arr.shape[0] == 1:
                 arr = arr[0]
             if arr.ndim != 3:

@@ -89,6 +89,42 @@ class TestHailoNmsProcessing(unittest.TestCase):
         self.assertEqual(scores.dtype, np.float32)
         self.assertEqual(class_ids.dtype, np.int64)
 
+    def test_1d_packed_hailo_nms_by_class_buffer_32080(self) -> None:
+        proc = HailoNms({"score_threshold": 0.2, "image_size": [640, 640], "num_classes": 80})
+        img = np.zeros((426, 640, 3), dtype=np.uint8)
+        proc.preprocess(img)
+
+        # Build a realistic 1D packed (32080,) float32 buffer:
+        # 80 classes * (1 + 80 * 5) = 32080
+        # Class 0: 2 boxes; Class 1: 0 boxes; Class 2: 1 box; remaining 77 classes: 0 boxes
+        packed = np.zeros((32080,), dtype=np.float32)
+        idx = 0
+        # Class 0
+        packed[idx] = 2.0
+        idx += 1
+        packed[idx : idx + 5] = [0.4128, 0.6589, 0.6321, 0.7220, 0.7529]
+        idx += 5
+        packed[idx : idx + 5] = [0.4340, 0.5984, 0.5032, 0.6351, 0.7294]
+        idx += 5
+        # Class 1 (0 boxes)
+        packed[idx] = 0.0
+        idx += 1
+        # Class 2 (1 box)
+        packed[idx] = 1.0
+        idx += 1
+        packed[idx : idx + 5] = [0.2500, 0.1000, 0.7500, 0.5000, 0.6100]
+
+        boxes, scores, class_ids = proc.postprocess([packed])
+
+        self.assertEqual(len(boxes), 3)
+        self.assertEqual(boxes.shape, (3, 4))
+        np.testing.assert_allclose(scores, [0.7529, 0.7294, 0.6100], atol=1e-4)
+        np.testing.assert_array_equal(class_ids, [0, 0, 2])
+        self.assertTrue(np.all(boxes[:, 0] < boxes[:, 2]))
+        self.assertTrue(np.all(boxes[:, 1] < boxes[:, 3]))
+        self.assertTrue(np.all(boxes[:, 0] >= 0.0) and np.all(boxes[:, 2] <= 640.0))
+        self.assertTrue(np.all(boxes[:, 1] >= 0.0) and np.all(boxes[:, 3] <= 426.0))
+
 
 if __name__ == "__main__":
     unittest.main()

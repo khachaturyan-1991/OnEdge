@@ -11,11 +11,14 @@ import argparse
 import atexit
 import base64
 import binascii
+import html
+import json
 import os
 from pathlib import Path, PurePosixPath
 import secrets
 import threading
 from typing import Any
+from urllib.parse import quote
 
 from ui.components import autoscroll_log_textarea, inject_theme, render_header
 from ui.ssh_client import (
@@ -163,8 +166,92 @@ def _list_local_configs(repo_root: Path) -> list[str]:
     return files
 
 
+def _safe_run_dir(results_root: Path, run_id: str) -> Path:
+    """Resolve `results_root / run_id` safely, rejecting path traversal."""
+    cleaned = str(run_id or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
+        raise ValueError("Invalid run_id")
+    base = results_root.resolve()
+    candidate = (base / cleaned).resolve()
+    if not candidate.is_relative_to(base) or candidate == base:
+        raise ValueError("run_id escapes results directory")
+    return candidate
+
+
+def _safe_sample_path(run_dir: Path, file_name: str) -> Path:
+    """Resolve `run_dir / 'samples' / file_name` safely, rejecting path traversal."""
+    cleaned = str(file_name or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
+        raise ValueError("Invalid sample file_name")
+    samples_root = (run_dir / "samples").resolve()
+    candidate = (samples_root / cleaned).resolve()
+    if not candidate.is_relative_to(samples_root) or candidate == samples_root:
+        raise ValueError("Sample path escapes samples directory")
+    return candidate
+
+
+def list_local_failure_runs(results_root: Path) -> list[dict[str, Any]]:
+    """Return metadata for local runs in `results_root` that contain `failures.json`."""
+    if not results_root.is_dir():
+        return []
+    runs: list[dict[str, Any]] = []
+    for entry in results_root.iterdir():
+        if not entry.is_dir():
+            continue
+        failures_file = entry / "failures.json"
+        if not failures_file.is_file():
+            continue
+        item: dict[str, Any] = {
+            "run_id": entry.name,
+            "mtime": failures_file.stat().st_mtime,
+        }
+        report_file = entry / "report.json"
+        if report_file.is_file():
+            try:
+                rep = json.loads(report_file.read_text(encoding="utf-8"))
+                item["run_name"] = rep.get("run_name")
+                item["timestamp_utc"] = rep.get("timestamp_utc")
+                item["accuracy"] = rep.get("accuracy")
+            except (OSError, json.JSONDecodeError):
+                pass
+        runs.append(item)
+    runs.sort(key=lambda r: float(r.get("mtime", 0.0)), reverse=True)
+    return runs
+
+
 def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None:
-    """Register optional auth middleware and the main OnEdge remote console page."""
+    """Register optional auth middleware, failure inspection APIs, and the main OnEdge UI."""
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse, JSONResponse
+
+    @app.get("/api/runs")
+    async def api_list_runs() -> Any:
+        results_root = resolve_repo_root() / "results"
+        return JSONResponse({"runs": list_local_failure_runs(results_root)})
+
+    @app.get("/api/runs/{run_id}/failures")
+    async def api_get_failures(run_id: str) -> Any:
+        results_root = resolve_repo_root() / "results"
+        try:
+            run_dir = _safe_run_dir(results_root, run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        failures_file = run_dir / "failures.json"
+        if not failures_file.is_file():
+            raise HTTPException(status_code=404, detail="failures.json not found")
+        return JSONResponse(json.loads(failures_file.read_text(encoding="utf-8")))
+
+    @app.get("/api/runs/{run_id}/samples/{file_name}")
+    async def api_get_sample_image(run_id: str, file_name: str) -> Any:
+        results_root = resolve_repo_root() / "results"
+        try:
+            run_dir = _safe_run_dir(results_root, run_id)
+            sample_file = _safe_sample_path(run_dir, file_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not sample_file.is_file():
+            raise HTTPException(status_code=404, detail="Sample image not found")
+        return FileResponse(path=str(sample_file))
 
     @app.middleware("http")
     async def enforce_optional_auth(request: Any, call_next: Any) -> Any:
@@ -241,313 +328,716 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 "</p>"
             )
 
-            # ── Card 1: Target Board SSH Connection ───────────────────
-            with ui.element("section").classes("tactile-card"):
-                with ui.element("div").classes("card-header-row"):
-                    ui.html(
-                        '<h2 class="config-section-title">'
-                        '<span class="material-icons" aria-hidden="true">router</span>'
-                        "Target Board Connection"
-                        "</h2>"
-                    )
-                    with ui.element("div").classes("console-meta-pills"):
-                        env_badge = (
-                            ui.label("env: —")
-                            .classes("save-indicator")
-                            .props('role="status" aria-live="polite" translate="no"')
-                        )
-                        sync_badge = (
-                            ui.label("Not synced")
-                            .classes("save-indicator")
-                            .props('role="status" aria-live="polite" translate="no"')
-                        )
-                        card_conn_pill = ui.label("● Disconnected").classes("save-indicator")
+            with ui.element("div").classes("inspector-nav-tabs"):
+                tab_runner_btn = ui.button("Runner & Console", icon="terminal").props("color=primary")
+                tab_inspector_btn = ui.button("Failure Inspector", icon="biotech").props("outline")
 
-                with ui.element("div").classes("connection-grid"):
-                    with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-host" class="field-label">SSH Target (Host or user@host)</label>')
-                        host_input = (
-                            ui.input(value=default_host, placeholder="root@172.16.37.233 or 192.168.1.50…")
-                            .props(
-                                'outlined dense input-id="ssh-host" name="ssh_host" '
-                                'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
-                            )
-                            .classes("w-full")
-                        )
-                    with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-port" class="field-label">SSH Port</label>')
-                        port_input = (
-                            ui.number(value=default_port, min=1, max=65535, precision=0, format="%.0f")
-                            .props('outlined dense input-id="ssh-port" name="ssh_port" inputmode="numeric"')
-                            .classes("w-full")
-                        )
-                    with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-user" class="field-label">Username</label>')
-                        user_input = (
-                            ui.input(value=default_user, placeholder="root…")
-                            .props(
-                                'outlined dense input-id="ssh-user" name="ssh_user" '
-                                'autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false"'
-                            )
-                            .classes("w-full")
-                        )
+            runner_view = ui.element("div").classes("w-full")
+            inspector_view = ui.element("div").classes("w-full")
+            inspector_view.set_visibility(False)
 
-                with ui.element("div").classes("connection-grid connection-grid--secondary"):
-                    with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-password" class="field-label">Password</label>')
-                        password_input = (
-                            ui.input(
-                                placeholder="Optional (SSH key / Dropbear root)…",
-                                password=True,
-                                password_toggle_button=True,
-                            )
-                            .props(
-                                'outlined dense input-id="ssh-password" name="ssh_password" '
-                                'autocomplete="current-password"'
-                            )
-                            .classes("w-full")
-                        )
-                    with ui.element("div").classes("field-stack"):
-                        ui.html('<label for="ssh-key" class="field-label">SSH Key Path</label>')
-                        key_input = (
-                            ui.input(value=default_key, placeholder="~/.ssh/id_ed25519 (optional)…")
-                            .props(
-                                'outlined dense input-id="ssh-key" name="ssh_key" '
-                                'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
-                            )
-                            .classes("w-full")
-                        )
-                    with ui.element("div").classes("field-stack"):
+            def _switch_main_tab(target: str) -> None:
+                is_insp = target == "inspector"
+                runner_view.set_visibility(not is_insp)
+                inspector_view.set_visibility(is_insp)
+                if is_insp:
+                    tab_runner_btn.props("outline")
+                    tab_inspector_btn.props(remove="outline", add="color=primary")
+                    refresh_inspector_runs()
+                else:
+                    tab_inspector_btn.props("outline")
+                    tab_runner_btn.props(remove="outline", add="color=primary")
+
+            tab_runner_btn.on("click", lambda: _switch_main_tab("runner"))
+            tab_inspector_btn.on("click", lambda: _switch_main_tab("inspector"))
+
+            with runner_view:
+
+                # ── Card 1: Target Board SSH Connection ───────────────────
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
                         ui.html(
-                            '<label for="ssh-remote-dir" class="field-label">Remote Path</label>'
+                            '<h2 class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">router</span>'
+                            "Target Board Connection"
+                            "</h2>"
                         )
-                        remote_dir_input = (
-                            ui.input(value=default_remote_dir, placeholder="~/.onedge_runner…")
-                            .props(
-                                'outlined dense input-id="ssh-remote-dir" name="remote_dir" '
-                                'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
+                        with ui.element("div").classes("console-meta-pills"):
+                            env_badge = (
+                                ui.label("env: —")
+                                .classes("save-indicator")
+                                .props('role="status" aria-live="polite" translate="no"')
                             )
-                            .classes("w-full")
-                        )
-
-                with ui.element("div").classes("connection-actions-row"):
-                    conn_feedback = (
-                        ui.label("Enter board SSH details and click Connect to auto-sync runtime.")
-                        .classes("connection-feedback")
-                        .props('role="status" aria-live="polite"')
-                    )
-                    with ui.element("div").classes("command-buttons-group"):
-                        resync_btn = ui.button("Re-Sync", icon="sync").props("outline")
-                        setup_env_btn = ui.button("Setup Env", icon="build").props("outline")
-                        disconnect_btn = ui.button("Disconnect", icon="link_off").props(
-                            "outline color=negative"
-                        )
-                        connect_btn = ui.button("Connect", icon="link").props("color=primary")
-
-            # ── Card 2: Benchmark Runner (YAML + Live Telemetry) ──────
-            repo_root_path = resolve_repo_root()
-            preset_files = _list_local_configs(repo_root_path)
-            initial_preset = preset_files[0] if preset_files else None
-            initial_yaml = ""
-            if initial_preset is not None:
-                try:
-                    initial_yaml = (repo_root_path / "configs" / initial_preset).read_text(
-                        encoding="utf-8"
-                    )
-                except OSError:
-                    initial_yaml = ""
-
-            with ui.element("section").classes("tactile-card"):
-                with ui.element("div").classes("card-header-row"):
-                    ui.html(
-                        '<h2 class="config-section-title">'
-                        '<span class="material-icons" aria-hidden="true">speed</span>'
-                        "Benchmark Runner"
-                        "</h2>"
-                    )
-                    bench_stage_pill = (
-                        ui.label("● Idle")
-                        .classes("save-indicator")
-                        .props('role="status" aria-live="polite"')
-                    )
-
-                with ui.element("div").classes("benchmark-toolbar"):
-                    with ui.element("div").classes("field-stack benchmark-preset-wrap"):
-                        ui.html(
-                            '<label for="bench-preset-select" class="field-label">'
-                            "Preset Config (configs/*.yaml)"
-                            "</label>"
-                        )
-                        preset_select = (
-                            ui.select(
-                                options=preset_files,
-                                value=initial_preset,
-                                with_input=False,
+                            sync_badge = (
+                                ui.label("Not synced")
+                                .classes("save-indicator")
+                                .props('role="status" aria-live="polite" translate="no"')
                             )
-                            .props('outlined dense input-id="bench-preset-select"')
-                            .classes("w-full")
-                        )
+                            card_conn_pill = ui.label("● Disconnected").classes("save-indicator")
 
-                    with ui.element("div").classes("command-buttons-group"):
-                        async def handle_yaml_upload(event: Any) -> None:
-                            try:
-                                raw_name = str(getattr(event.file, "name", "") or "config.yaml")
-                                fname = Path(raw_name.replace("\\", "/")).name
-                                if Path(fname).suffix.lower() not in (".yaml", ".yml"):
-                                    raise ValueError("Please upload a .yaml or .yml file.")
-                                raw_bytes = await event.file.read()
-                                text = raw_bytes.decode("utf-8")
-                                yaml_editor.set_value(text)
-                                bench_feedback.set_text(f"Loaded uploaded config: {fname}")
-                                bench_feedback.classes(replace="connection-feedback positive")
-                            except Exception as exc:
-                                bench_feedback.set_text(f"Upload failed: {exc}")
-                                bench_feedback.classes(replace="connection-feedback error")
-                            finally:
-                                yaml_uploader.reset()
-
-                        yaml_uploader = (
-                            ui.upload(
-                                label="Upload YAML",
-                                auto_upload=True,
-                                on_upload=handle_yaml_upload,
+                    with ui.element("div").classes("connection-grid"):
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="ssh-host" class="field-label">SSH Target (Host or user@host)</label>')
+                            host_input = (
+                                ui.input(value=default_host, placeholder="root@172.16.37.233 or 192.168.1.50…")
+                                .props(
+                                    'outlined dense input-id="ssh-host" name="ssh_host" '
+                                    'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
+                                )
+                                .classes("w-full")
                             )
-                            .props("accept=.yaml,.yml")
-                            .style("display:none")
-                        )
-                        yaml_file_input = (
-                            ui.element("input")
-                            .props('type="file" accept=".yaml,.yml"')
-                            .style("display:none")
-                        )
-                        yaml_file_input.on(
-                            "change",
-                            js_handler=(
-                                f"(e) => {{ const inp = e.target; const u = getElement({yaml_uploader.id}); "
-                                f"if (u && u.$refs.qRef && inp.files.length) {{ u.$refs.qRef.addFiles(Array.from(inp.files)); }} "
-                                f"inp.value = ''; }}"
-                            ),
-                        )
-                        upload_yaml_btn = (
-                            ui.button("Upload YAML", icon="upload_file")
-                            .props("outline")
-                            .on("click", js_handler=f"() => getHtmlElement({yaml_file_input.id}).click()")
-                        )
-                        run_bench_btn = ui.button("Run Benchmark", icon="play_arrow").props("color=primary")
-                        stop_bench_btn = ui.button("Stop", icon="stop").props("outline color=negative")
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="ssh-port" class="field-label">SSH Port</label>')
+                            port_input = (
+                                ui.number(value=default_port, min=1, max=65535, precision=0, format="%.0f")
+                                .props('outlined dense input-id="ssh-port" name="ssh_port" inputmode="numeric"')
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="ssh-user" class="field-label">Username</label>')
+                            user_input = (
+                                ui.input(value=default_user, placeholder="root…")
+                                .props(
+                                    'outlined dense input-id="ssh-user" name="ssh_user" '
+                                    'autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false"'
+                                )
+                                .classes("w-full")
+                            )
 
-                with ui.element("div").classes("field-stack"):
-                    ui.html(
-                        '<label for="yaml-config-editor" class="field-label">'
-                        "Active Benchmark YAML (uploaded to .onedge_active_config.yaml on run)"
-                        "</label>"
-                    )
-                    yaml_editor = (
-                        ui.textarea(value=initial_yaml)
-                        .props(
-                            'outlined input-id="yaml-config-editor" '
-                            'spellcheck="false" autocomplete="off"'
-                        )
-                        .classes("w-full yaml-editor-textarea")
-                    )
+                    with ui.element("div").classes("connection-grid connection-grid--secondary"):
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="ssh-password" class="field-label">Password</label>')
+                            password_input = (
+                                ui.input(
+                                    placeholder="Optional (SSH key / Dropbear root)…",
+                                    password=True,
+                                    password_toggle_button=True,
+                                )
+                                .props(
+                                    'outlined dense input-id="ssh-password" name="ssh_password" '
+                                    'autocomplete="current-password"'
+                                )
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="ssh-key" class="field-label">SSH Key Path</label>')
+                            key_input = (
+                                ui.input(value=default_key, placeholder="~/.ssh/id_ed25519 (optional)…")
+                                .props(
+                                    'outlined dense input-id="ssh-key" name="ssh_key" '
+                                    'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
+                                )
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html(
+                                '<label for="ssh-remote-dir" class="field-label">Remote Path</label>'
+                            )
+                            remote_dir_input = (
+                                ui.input(value=default_remote_dir, placeholder="~/.onedge_runner…")
+                                .props(
+                                    'outlined dense input-id="ssh-remote-dir" name="remote_dir" '
+                                    'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"'
+                                )
+                                .classes("w-full")
+                            )
 
-                with ui.element("div").classes("benchmark-progress-wrap"):
-                    with ui.element("div").classes("benchmark-progress-header"):
-                        bench_feedback = (
-                            ui.label("Select or upload a YAML config, then click Run Benchmark.")
+                    with ui.element("div").classes("connection-actions-row"):
+                        conn_feedback = (
+                            ui.label("Enter board SSH details and click Connect to auto-sync runtime.")
                             .classes("connection-feedback")
                             .props('role="status" aria-live="polite"')
                         )
-                        bench_pct_label = ui.label("0%").classes("benchmark-pct-label")
-                    bench_progress_bar = (
-                        ui.linear_progress(value=0.0, show_value=False)
-                        .props("rounded size=8px color=primary")
-                        .classes("w-full")
-                    )
+                        with ui.element("div").classes("command-buttons-group"):
+                            resync_btn = ui.button("Re-Sync", icon="sync").props("outline")
+                            setup_env_btn = ui.button("Setup Env", icon="build").props("outline")
+                            disconnect_btn = ui.button("Disconnect", icon="link_off").props(
+                                "outline color=negative"
+                            )
+                            connect_btn = ui.button("Connect", icon="link").props("color=primary")
 
-                with ui.element("div").classes("telemetry-strip"):
-                    with ui.element("div").classes("telemetry-tile"):
-                        ui.label("Live FPS").classes("telemetry-tile-label")
-                        live_fps_val = ui.label("—").classes("telemetry-tile-value")
-                    with ui.element("div").classes("telemetry-tile"):
-                        ui.label("Temp (°C)").classes("telemetry-tile-label")
-                        live_temp_val = ui.label("—").classes("telemetry-tile-value")
-                    with ui.element("div").classes("telemetry-tile"):
-                        ui.label("Power (W)").classes("telemetry-tile-label")
-                        live_power_val = ui.label("—").classes("telemetry-tile-value")
-
-                with ui.element("div").classes("summary-card") as summary_card:
-                    ui.html(
-                        '<div class="config-section-title" style="margin-bottom:4px;">'
-                        '<span class="material-icons" aria-hidden="true">task_alt</span>'
-                        "Run Summary"
-                        "</div>"
-                    )
-                    with ui.element("div").classes("summary-grid"):
-                        with ui.element("div").classes("summary-metric"):
-                            ui.label("Latency (p50 / p95 / p99)").classes("summary-metric-label")
-                            sum_latency_val = ui.label("—").classes("summary-metric-value")
-                        with ui.element("div").classes("summary-metric"):
-                            ui.label("Soak FPS").classes("summary-metric-label")
-                            sum_soak_val = ui.label("—").classes("summary-metric-value")
-                        with ui.element("div").classes("summary-metric"):
-                            ui.label("Accuracy").classes("summary-metric-label")
-                            sum_accuracy_val = ui.label("—").classes("summary-metric-value")
-                    sum_saved_path_lbl = ui.label("").classes("summary-saved-path")
-                summary_card.set_visibility(False)
-
-            # ── Card 3: Live Command Bar & Streaming Terminal Log ─────
-            with ui.element("section").classes("tactile-card"):
-                with ui.element("div").classes("card-header-row"):
-                    ui.html(
-                        '<h2 class="config-section-title">'
-                        '<span class="material-icons" aria-hidden="true">terminal</span>'
-                        "Remote Execution &amp; Terminal Log"
-                        "</h2>"
-                    )
-                    with ui.element("div").classes("console-meta-pills"):
-                        cwd_pill = (
-                            ui.label(f"cwd: {session.remote_dir}")
-                            .classes("cwd-pill")
-                            .props('translate="no"')
+                # ── Card 2: Benchmark Runner (YAML + Live Telemetry) ──────
+                repo_root_path = resolve_repo_root()
+                preset_files = _list_local_configs(repo_root_path)
+                initial_preset = preset_files[0] if preset_files else None
+                initial_yaml = ""
+                if initial_preset is not None:
+                    try:
+                        initial_yaml = (repo_root_path / "configs" / initial_preset).read_text(
+                            encoding="utf-8"
                         )
-                        exec_status_pill = (
+                    except OSError:
+                        initial_yaml = ""
+
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
+                        ui.html(
+                            '<h2 class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">speed</span>'
+                            "Benchmark Runner"
+                            "</h2>"
+                        )
+                        bench_stage_pill = (
                             ui.label("● Idle")
                             .classes("save-indicator")
                             .props('role="status" aria-live="polite"')
                         )
 
-                with ui.element("div").classes("field-stack"):
-                    ui.html(
-                        '<label for="remote-command-input" class="field-label">'
-                        "Command (runs inside Remote OnEdge Directory)"
-                        "</label>"
-                    )
-                    with ui.element("div").classes("command-bar-row"):
-                        with ui.element("div").classes("command-input-wrap"):
-                            cmd_input = (
-                                ui.input(placeholder="onedge --config configs/yolov8_coco.yaml…")
-                                .props(
-                                    'outlined dense input-id="remote-command-input" name="remote_command" '
-                                    'autocomplete="off" autocorrect="off" autocapitalize="none" '
-                                    'spellcheck="false" enterkeyhint="send"'
+                    with ui.element("div").classes("benchmark-toolbar"):
+                        with ui.element("div").classes("field-stack benchmark-preset-wrap"):
+                            ui.html(
+                                '<label for="bench-preset-select" class="field-label">'
+                                "Preset Config (configs/*.yaml)"
+                                "</label>"
+                            )
+                            preset_select = (
+                                ui.select(
+                                    options=preset_files,
+                                    value=initial_preset,
+                                    with_input=False,
                                 )
+                                .props('outlined dense input-id="bench-preset-select"')
                                 .classes("w-full")
                             )
-                            with cmd_input.add_slot("prepend"):
-                                ui.label("$").classes("command-prompt-prefix")
-                        with ui.element("div").classes("command-buttons-group"):
-                            run_btn = ui.button("Run", icon="play_arrow").props("color=primary")
-                            cancel_btn = ui.button("Cancel", icon="stop").props(
-                                "outline color=negative"
-                            )
-                            clear_btn = ui.button("Clear Log", icon="delete_sweep").props("outline")
 
-                terminal_output = (
-                    ui.textarea(value="")
-                    .props('readonly outlined aria-label="Remote terminal log output"')
-                    .classes("w-full terminal-log-textarea")
+                        with ui.element("div").classes("command-buttons-group"):
+                            async def handle_yaml_upload(event: Any) -> None:
+                                try:
+                                    raw_name = str(getattr(event.file, "name", "") or "config.yaml")
+                                    fname = Path(raw_name.replace("\\", "/")).name
+                                    if Path(fname).suffix.lower() not in (".yaml", ".yml"):
+                                        raise ValueError("Please upload a .yaml or .yml file.")
+                                    raw_bytes = await event.file.read()
+                                    text = raw_bytes.decode("utf-8")
+                                    yaml_editor.set_value(text)
+                                    bench_feedback.set_text(f"Loaded uploaded config: {fname}")
+                                    bench_feedback.classes(replace="connection-feedback positive")
+                                except Exception as exc:
+                                    bench_feedback.set_text(f"Upload failed: {exc}")
+                                    bench_feedback.classes(replace="connection-feedback error")
+                                finally:
+                                    yaml_uploader.reset()
+
+                            yaml_uploader = (
+                                ui.upload(
+                                    label="Upload YAML",
+                                    auto_upload=True,
+                                    on_upload=handle_yaml_upload,
+                                )
+                                .props("accept=.yaml,.yml")
+                                .style("display:none")
+                            )
+                            yaml_file_input = (
+                                ui.element("input")
+                                .props('type="file" accept=".yaml,.yml"')
+                                .style("display:none")
+                            )
+                            yaml_file_input.on(
+                                "change",
+                                js_handler=(
+                                    f"(e) => {{ const inp = e.target; const u = getElement({yaml_uploader.id}); "
+                                    f"if (u && u.$refs.qRef && inp.files.length) {{ u.$refs.qRef.addFiles(Array.from(inp.files)); }} "
+                                    f"inp.value = ''; }}"
+                                ),
+                            )
+                            upload_yaml_btn = (
+                                ui.button("Upload YAML", icon="upload_file")
+                                .props("outline")
+                                .on("click", js_handler=f"() => getHtmlElement({yaml_file_input.id}).click()")
+                            )
+                            run_bench_btn = ui.button("Run Benchmark", icon="play_arrow").props("color=primary")
+                            stop_bench_btn = ui.button("Stop", icon="stop").props("outline color=negative")
+
+                    with ui.element("div").classes("field-stack"):
+                        ui.html(
+                            '<label for="yaml-config-editor" class="field-label">'
+                            "Active Benchmark YAML (uploaded to .onedge_active_config.yaml on run)"
+                            "</label>"
+                        )
+                        yaml_editor = (
+                            ui.textarea(value=initial_yaml)
+                            .props(
+                                'outlined input-id="yaml-config-editor" '
+                                'spellcheck="false" autocomplete="off"'
+                            )
+                            .classes("w-full yaml-editor-textarea")
+                        )
+
+                    with ui.element("div").classes("benchmark-progress-wrap"):
+                        with ui.element("div").classes("benchmark-progress-header"):
+                            bench_feedback = (
+                                ui.label("Select or upload a YAML config, then click Run Benchmark.")
+                                .classes("connection-feedback")
+                                .props('role="status" aria-live="polite"')
+                            )
+                            bench_pct_label = ui.label("0%").classes("benchmark-pct-label")
+                        bench_progress_bar = (
+                            ui.linear_progress(value=0.0, show_value=False)
+                            .props("rounded size=8px color=primary")
+                            .classes("w-full")
+                        )
+
+                    with ui.element("div").classes("telemetry-strip"):
+                        with ui.element("div").classes("telemetry-tile"):
+                            ui.label("Live FPS").classes("telemetry-tile-label")
+                            live_fps_val = ui.label("—").classes("telemetry-tile-value")
+                        with ui.element("div").classes("telemetry-tile"):
+                            ui.label("Temp (°C)").classes("telemetry-tile-label")
+                            live_temp_val = ui.label("—").classes("telemetry-tile-value")
+                        with ui.element("div").classes("telemetry-tile"):
+                            ui.label("Power (W)").classes("telemetry-tile-label")
+                            live_power_val = ui.label("—").classes("telemetry-tile-value")
+
+                    with ui.element("div").classes("summary-card") as summary_card:
+                        ui.html(
+                            '<div class="config-section-title" style="margin-bottom:4px;">'
+                            '<span class="material-icons" aria-hidden="true">task_alt</span>'
+                            "Run Summary"
+                            "</div>"
+                        )
+                        with ui.element("div").classes("summary-grid"):
+                            with ui.element("div").classes("summary-metric"):
+                                ui.label("Latency (p50 / p95 / p99)").classes("summary-metric-label")
+                                sum_latency_val = ui.label("—").classes("summary-metric-value")
+                            with ui.element("div").classes("summary-metric"):
+                                ui.label("Soak FPS").classes("summary-metric-label")
+                                sum_soak_val = ui.label("—").classes("summary-metric-value")
+                            with ui.element("div").classes("summary-metric"):
+                                ui.label("Accuracy").classes("summary-metric-label")
+                                sum_accuracy_val = ui.label("—").classes("summary-metric-value")
+                        sum_saved_path_lbl = ui.label("").classes("summary-saved-path")
+                    summary_card.set_visibility(False)
+
+                # ── Card 3: Live Command Bar & Streaming Terminal Log ─────
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
+                        ui.html(
+                            '<h2 class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">terminal</span>'
+                            "Remote Execution &amp; Terminal Log"
+                            "</h2>"
+                        )
+                        with ui.element("div").classes("console-meta-pills"):
+                            cwd_pill = (
+                                ui.label(f"cwd: {session.remote_dir}")
+                                .classes("cwd-pill")
+                                .props('translate="no"')
+                            )
+                            exec_status_pill = (
+                                ui.label("● Idle")
+                                .classes("save-indicator")
+                                .props('role="status" aria-live="polite"')
+                            )
+
+                    with ui.element("div").classes("field-stack"):
+                        ui.html(
+                            '<label for="remote-command-input" class="field-label">'
+                            "Command (runs inside Remote OnEdge Directory)"
+                            "</label>"
+                        )
+                        with ui.element("div").classes("command-bar-row"):
+                            with ui.element("div").classes("command-input-wrap"):
+                                cmd_input = (
+                                    ui.input(placeholder="onedge --config configs/yolov8_coco.yaml…")
+                                    .props(
+                                        'outlined dense input-id="remote-command-input" name="remote_command" '
+                                        'autocomplete="off" autocorrect="off" autocapitalize="none" '
+                                        'spellcheck="false" enterkeyhint="send"'
+                                    )
+                                    .classes("w-full")
+                                )
+                                with cmd_input.add_slot("prepend"):
+                                    ui.label("$").classes("command-prompt-prefix")
+                            with ui.element("div").classes("command-buttons-group"):
+                                run_btn = ui.button("Run", icon="play_arrow").props("color=primary")
+                                cancel_btn = ui.button("Cancel", icon="stop").props(
+                                    "outline color=negative"
+                                )
+                                clear_btn = ui.button("Clear Log", icon="delete_sweep").props("outline")
+
+                    terminal_output = (
+                        ui.textarea(value="")
+                        .props('readonly outlined aria-label="Remote terminal log output"')
+                        .classes("w-full terminal-log-textarea")
+                    )
+
+            # ── Failure Inspector View (accessible online & offline) ─
+            inspector_state: dict[str, Any] = {
+                "runs": [],
+                "selected_run": None,
+                "doc": None,
+                "filter": "all",
+                "filtered_samples": [],
+                "sample_idx": 0,
+                "show_gt": True,
+                "show_errors": True,
+                "show_tp": False,
+                "min_score": 0.20,
+                "highlight": None,  # ("gt" | "pred", index)
+            }
+
+            with inspector_view:
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
+                        ui.html(
+                            '<h2 class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">biotech</span>'
+                            "COCO Failure Inspector"
+                            "</h2>"
+                        )
+                        with ui.element("div").classes("command-buttons-group"):
+                            insp_refresh_btn = ui.button("Refresh", icon="refresh").props("outline")
+                            insp_prev_btn = ui.button("Prev", icon="chevron_left").props("outline")
+                            insp_next_btn = ui.button("Next", icon="chevron_right").props("outline")
+
+                    with ui.element("div").classes("benchmark-toolbar"):
+                        with ui.element("div").classes("field-stack benchmark-preset-wrap"):
+                            ui.html('<label for="insp-run-select" class="field-label">Local Run (results/&lt;run_id&gt;/failures.json)</label>')
+                            insp_run_select = (
+                                ui.select(options=[], value=None, with_input=False)
+                                .props('outlined dense input-id="insp-run-select"')
+                                .classes("w-full")
+                            )
+                        insp_count_label = ui.label("No failure runs loaded.").classes("connection-feedback")
+
+                    insp_summary_strip = ui.element("div").classes("inspector-summary-strip")
+
+                    with ui.element("div").classes("command-buttons-group").style("margin-bottom: 12px;"):
+                        filter_buttons: dict[str, Any] = {}
+                        for fkey, flabel in (
+                            ("all", "All"),
+                            ("cls", "Wrong Class"),
+                            ("loc", "Bad BBox"),
+                            ("fn", "Missed"),
+                            ("fp", "False Positives"),
+                        ):
+                            btn = ui.button(flabel).props(
+                                "color=primary" if fkey == "all" else "outline"
+                            )
+                            filter_buttons[fkey] = btn
+
+                    with ui.element("div").classes("inspector-controls-row"):
+                        with ui.element("div").classes("command-buttons-group"):
+                            chk_gt = ui.checkbox("Ground Truth", value=True)
+                            chk_err = ui.checkbox("Errors", value=True)
+                            chk_tp = ui.checkbox("Correct (TP)", value=False)
+                        with ui.element("div").classes("field-stack").style("min-width: 210px; flex: 0 1 260px;"):
+                            insp_score_lbl = ui.label("Min Score: 0.20").classes("field-label")
+                            insp_score_slider = ui.slider(min=0.0, max=0.95, step=0.05, value=0.20)
+
+                    with ui.element("div").classes("inspector-workspace"):
+                        with ui.element("div"):
+                            insp_canvas_html = ui.html(
+                                '<div style="padding:32px; color:var(--text-secondary);">'
+                                "Select a run with failure samples to inspect bounding boxes."
+                                "</div>"
+                            )
+                            insp_thumb_strip = ui.element("div").classes("inspector-thumb-strip")
+                        with ui.element("div"):
+                            ui.html(
+                                '<div class="config-section-title" style="margin-bottom:8px;">'
+                                '<span class="material-icons" aria-hidden="true">list_alt</span>'
+                                "Detections &amp; Errors"
+                                "</div>"
+                            )
+                            insp_details_container = ui.element("div").classes("inspector-details-list")
+
+            def _render_inspector_svg() -> None:
+                samples = inspector_state["filtered_samples"]
+                idx = int(inspector_state["sample_idx"])
+                if not samples or idx < 0 or idx >= len(samples):
+                    insp_canvas_html.set_content(
+                        '<div style="padding:32px; color:var(--text-secondary);">'
+                        "No samples match the active filter."
+                        "</div>"
+                    )
+                    insp_details_container.clear()
+                    insp_prev_btn.set_enabled(False)
+                    insp_next_btn.set_enabled(False)
+                    return
+
+                insp_prev_btn.set_enabled(idx > 0)
+                insp_next_btn.set_enabled(idx < len(samples) - 1)
+
+                sample = samples[idx]
+                run_id = str(inspector_state["selected_run"] or "")
+                fname = str(sample.get("file_name") or "")
+                w = max(1, int(sample.get("width") or 640))
+                h = max(1, int(sample.get("height") or 480))
+                min_score = float(inspector_state["min_score"])
+                highlight = inspector_state["highlight"]
+
+                img_url = f"/api/runs/{quote(run_id, safe='')}/samples/{quote(fname, safe='')}"
+                stroke_base = max(2.0, min(w, h) / 260.0)
+                font_px = max(11, int(round(min(w, h) / 42)))
+
+                svg_parts: list[str] = []
+
+                def _draw_box(
+                    bbox: list[float],
+                    color: str,
+                    label_txt: str,
+                    *,
+                    dashed: bool = False,
+                    is_hl: bool = False,
+                ) -> None:
+                    x1, y1, x2, y2 = [float(v) for v in bbox]
+                    bw = max(1.0, x2 - x1)
+                    bh = max(1.0, y2 - y1)
+                    sw = stroke_base * (2.2 if is_hl else 1.0)
+                    dash_attr = ' stroke-dasharray="6 4"' if dashed else ""
+                    fill_op = "0.18" if is_hl else "0.04"
+                    svg_parts.append(
+                        f'<rect x="{x1:.1f}" y="{y1:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                        f'fill="{color}" fill-opacity="{fill_op}" stroke="{color}" '
+                        f'stroke-width="{sw:.1f}"{dash_attr} />'
+                    )
+                    lbl_y = max(font_px + 4, y1 - 3)
+                    safe_lbl = html.escape(label_txt)
+                    rect_w = max(44.0, len(label_txt) * (font_px * 0.58) + 8.0)
+                    svg_parts.append(
+                        f'<rect x="{x1:.1f}" y="{lbl_y - font_px - 2:.1f}" '
+                        f'width="{rect_w:.1f}" height="{font_px + 5:.1f}" '
+                        f'fill="{color}" fill-opacity="0.88" rx="3" />'
+                    )
+                    svg_parts.append(
+                        f'<text x="{x1 + 4:.1f}" y="{lbl_y:.1f}" fill="#0b0d12" '
+                        f'font-size="{font_px}" font-weight="700" '
+                        f'font-family="ui-monospace, Menlo, monospace">{safe_lbl}</text>'
+                    )
+
+                if inspector_state["show_gt"]:
+                    for g_idx, gt in enumerate(sample.get("ground_truth") or []):
+                        missed = bool(gt.get("missed"))
+                        cname = str(gt.get("class_name", gt.get("class_id", "")))
+                        lbl = f"GT: {cname}" + (" [MISSED]" if missed else "")
+                        _draw_box(
+                            gt["bbox"],
+                            "#34d399",
+                            lbl,
+                            dashed=missed,
+                            is_hl=(highlight == ("gt", g_idx)),
+                        )
+
+                color_map = {
+                    "cls": "#e879f9",
+                    "loc": "#fbbf24",
+                    "fp": "#f87171",
+                    "tp": "#38bdf8",
+                }
+                preds = sample.get("predictions") or []
+                for p_idx, pred in enumerate(preds):
+                    score = float(pred.get("score", 0.0))
+                    if score < min_score:
+                        continue
+                    etype = str(pred.get("error_type", "fp"))
+                    if etype == "tp" and not inspector_state["show_tp"]:
+                        continue
+                    if etype != "tp" and not inspector_state["show_errors"]:
+                        continue
+                    cname = str(pred.get("class_name", pred.get("class_id", "")))
+                    lbl = f"{cname} {score:.2f} [{etype.upper()}]"
+                    _draw_box(
+                        pred["bbox"],
+                        color_map.get(etype, "#f87171"),
+                        lbl,
+                        is_hl=(highlight == ("pred", p_idx)),
+                    )
+
+                insp_canvas_html.set_content(
+                    f'<div class="inspector-canvas-box">'
+                    f'<img src="{html.escape(img_url)}" alt="{html.escape(fname)}" />'
+                    f'<svg class="inspector-svg-overlay" viewBox="0 0 {w} {h}" '
+                    f'preserveAspectRatio="xMidYMid meet">{"".join(svg_parts)}</svg>'
+                    f"</div>"
                 )
+
+                # Side details list
+                insp_details_container.clear()
+                with insp_details_container:
+                    for p_idx, pred in enumerate(preds):
+                        score = float(pred.get("score", 0.0))
+                        if score < min_score:
+                            continue
+                        etype = str(pred.get("error_type", "fp"))
+                        if etype == "tp" and not inspector_state["show_tp"]:
+                            continue
+                        if etype != "tp" and not inspector_state["show_errors"]:
+                            continue
+                        cname = str(pred.get("class_name", pred.get("class_id", "")))
+                        iou = float(pred.get("iou", 0.0))
+                        if etype == "cls":
+                            desc = (
+                                f"Pred: {cname} ({score:.2f}) vs GT: "
+                                f"{pred.get('matched_gt_class', '?')} — IoU {iou:.2f} [Wrong Class]"
+                            )
+                        elif etype == "loc":
+                            desc = f"Pred: {cname} ({score:.2f}) — IoU {iou:.2f} [Bad BBox]"
+                        elif etype == "fp":
+                            desc = f"Pred: {cname} ({score:.2f}) — IoU {iou:.2f} [False Positive]"
+                        else:
+                            desc = f"Pred: {cname} ({score:.2f}) — IoU {iou:.2f} [TP]"
+                        hl_cls = (
+                            "inspector-detail-item active"
+                            if highlight == ("pred", p_idx)
+                            else "inspector-detail-item"
+                        )
+                        ui.button(
+                            desc,
+                            on_click=lambda _e, target=("pred", p_idx): _set_inspector_highlight(target),
+                        ).props("flat no-caps").classes(hl_cls)
+
+                    for g_idx, gt in enumerate(sample.get("ground_truth") or []):
+                        if not gt.get("missed"):
+                            continue
+                        cname = str(gt.get("class_name", gt.get("class_id", "")))
+                        hl_cls = (
+                            "inspector-detail-item active"
+                            if highlight == ("gt", g_idx)
+                            else "inspector-detail-item"
+                        )
+                        ui.button(
+                            f"Missed GT: {cname} [FN]",
+                            on_click=lambda _e, target=("gt", g_idx): _set_inspector_highlight(target),
+                        ).props("flat no-caps").classes(hl_cls)
+
+            def _set_inspector_highlight(target: tuple[str, int]) -> None:
+                inspector_state["highlight"] = (
+                    None if inspector_state["highlight"] == target else target
+                )
+                _render_inspector_svg()
+
+            def _render_inspector_thumbs() -> None:
+                insp_thumb_strip.clear()
+                samples = inspector_state["filtered_samples"]
+                run_id = str(inspector_state["selected_run"] or "")
+                active_idx = int(inspector_state["sample_idx"])
+                with insp_thumb_strip:
+                    for s_idx, s in enumerate(samples):
+                        fname = str(s.get("file_name") or "")
+                        img_url = f"/api/runs/{quote(run_id, safe='')}/samples/{quote(fname, safe='')}"
+                        errs = ",".join(s.get("primary_errors") or []) or "ok"
+                        cls_name = "inspector-thumb-btn active" if s_idx == active_idx else "inspector-thumb-btn"
+                        with ui.element("button").classes(cls_name).on(
+                            "click", lambda _e, i=s_idx: _select_inspector_sample(i)
+                        ):
+                            ui.html(f'<img src="{html.escape(img_url)}" alt="{html.escape(fname)}" />')
+                            ui.label(f"#{s.get('image_id')} ({errs})").style(
+                                "font-size:0.68rem; color:var(--text-secondary);"
+                            )
+
+            def _select_inspector_sample(idx: int) -> None:
+                inspector_state["sample_idx"] = idx
+                inspector_state["highlight"] = None
+                _render_inspector_thumbs()
+                _render_inspector_svg()
+
+            def _apply_inspector_filter(fkey: str | None = None) -> None:
+                if fkey is not None:
+                    inspector_state["filter"] = fkey
+                active_filter = str(inspector_state["filter"])
+                for k, b in filter_buttons.items():
+                    if k == active_filter:
+                        b.props(remove="outline", add="color=primary")
+                    else:
+                        b.props("outline")
+                doc = inspector_state["doc"] or {}
+                all_samples = list(doc.get("samples") or [])
+                if active_filter == "all":
+                    filtered = all_samples
+                else:
+                    filtered = [
+                        s
+                        for s in all_samples
+                        if int((s.get("counts") or {}).get(active_filter, 0)) > 0
+                    ]
+                inspector_state["filtered_samples"] = filtered
+                inspector_state["sample_idx"] = 0
+                inspector_state["highlight"] = None
+                insp_count_label.set_text(
+                    f"Showing {len(filtered)} of {len(all_samples)} failure sample(s)."
+                )
+                _render_inspector_thumbs()
+                _render_inspector_svg()
+
+            def _load_inspector_run(run_id: str | None) -> None:
+                inspector_state["selected_run"] = run_id
+                insp_summary_strip.clear()
+                if not run_id:
+                    inspector_state["doc"] = None
+                    _apply_inspector_filter()
+                    return
+                results_root = resolve_repo_root() / "results"
+                try:
+                    run_dir = _safe_run_dir(results_root, run_id)
+                    doc = json.loads((run_dir / "failures.json").read_text(encoding="utf-8"))
+                except Exception:
+                    inspector_state["doc"] = None
+                    _apply_inspector_filter()
+                    return
+
+                inspector_state["doc"] = doc
+                if doc.get("score_threshold") is not None:
+                    val = float(doc["score_threshold"])
+                    inspector_state["min_score"] = val
+                    insp_score_slider.set_value(val)
+                    insp_score_lbl.set_text(f"Min Score: {val:.2f}")
+
+                summary = doc.get("summary") or {}
+                with insp_summary_strip:
+                    ui.label(f"Wrong Class (cls): {summary.get('total_cls', 0)}").classes("err-pill err-pill--cls")
+                    ui.label(f"Bad BBox (loc): {summary.get('total_loc', 0)}").classes("err-pill err-pill--loc")
+                    ui.label(f"Missed (fn): {summary.get('total_fn', 0)}").classes("err-pill err-pill--fn")
+                    ui.label(f"False Positive (fp): {summary.get('total_fp', 0)}").classes("err-pill err-pill--fp")
+                _apply_inspector_filter()
+
+            def refresh_inspector_runs(preferred_run_id: str | None = None) -> None:
+                runs = list_local_failure_runs(resolve_repo_root() / "results")
+                inspector_state["runs"] = runs
+                run_ids = [r["run_id"] for r in runs]
+                insp_run_select.options = run_ids
+                chosen = preferred_run_id if (preferred_run_id in run_ids) else (run_ids[0] if run_ids else None)
+                insp_run_select.value = chosen
+                insp_run_select.update()
+                _load_inspector_run(chosen)
+
+            insp_refresh_btn.on("click", lambda: refresh_inspector_runs(inspector_state["selected_run"]))
+            insp_run_select.on_value_change(
+                lambda e: _load_inspector_run(getattr(e, "value", None) or insp_run_select.value)
+            )
+            insp_prev_btn.on(
+                "click",
+                lambda: _select_inspector_sample(max(0, int(inspector_state["sample_idx"]) - 1)),
+            )
+            insp_next_btn.on(
+                "click",
+                lambda: _select_inspector_sample(
+                    min(
+                        max(0, len(inspector_state["filtered_samples"]) - 1),
+                        int(inspector_state["sample_idx"]) + 1,
+                    )
+                ),
+            )
+            for fk, fb in filter_buttons.items():
+                fb.on("click", lambda _e, key=fk: _apply_inspector_filter(key))
+
+            def _on_overlay_toggle() -> None:
+                inspector_state["show_gt"] = bool(chk_gt.value)
+                inspector_state["show_errors"] = bool(chk_err.value)
+                inspector_state["show_tp"] = bool(chk_tp.value)
+                _render_inspector_svg()
+
+            chk_gt.on_value_change(lambda _e: _on_overlay_toggle())
+            chk_err.on_value_change(lambda _e: _on_overlay_toggle())
+            chk_tp.on_value_change(lambda _e: _on_overlay_toggle())
+
+            def _on_score_change(e: Any) -> None:
+                val = float(getattr(e, "value", None) if getattr(e, "value", None) is not None else insp_score_slider.value)
+                inspector_state["min_score"] = val
+                insp_score_lbl.set_text(f"Min Score: {val:.2f}")
+                _render_inspector_svg()
+
+            insp_score_slider.on_value_change(_on_score_change)
 
         def flush_terminal_log() -> None:
             with buffer_lock:
@@ -991,13 +1481,23 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         saved_local = await run.io_bound(
                             lambda: session.download_file(remote_report, local_dir / "report.json")
                         )
-                        remote_cfg = str(PurePosixPath(remote_report).parent / "resolved_config.yaml")
+                        remote_run_dir = str(PurePosixPath(remote_report).parent)
+                        remote_cfg = f"{remote_run_dir}/resolved_config.yaml"
                         try:
                             await run.io_bound(
                                 lambda: session.download_file(remote_cfg, local_dir / "resolved_config.yaml")
                             )
                         except Exception:
                             pass
+                        pulled_failures = await run.io_bound(
+                            lambda: session.pull_failure_artifacts(
+                                remote_run_dir,
+                                local_dir,
+                                on_status=_emit_sync_status,
+                            )
+                        )
+                        if pulled_failures is not None:
+                            refresh_inspector_runs(preferred_run_id=run_id)
 
                     summary = comp.get("summary") or {}
                     p50 = summary.get("latency_p50_ms")

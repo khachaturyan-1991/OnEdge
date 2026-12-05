@@ -941,6 +941,87 @@ class SSHSession:
                     pass
         return dest
 
+    def pull_failure_artifacts(
+        self,
+        remote_run_dir: str,
+        local_run_dir: Path | str,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Download `failures.json` and its `samples/*` images from `remote_run_dir` via SFTP."""
+        with self._lock:
+            if not self._is_connected_unlocked() or self._client is None:
+                raise SSHConnectionError("Not connected to remote board.")
+
+        resolved_dir = self._resolve_remote_subpath(remote_run_dir).rstrip("/")
+        local_dir = Path(local_run_dir)
+        local_failures = local_dir / "failures.json"
+        remote_failures = f"{resolved_dir}/failures.json"
+
+        try:
+            self.download_file(remote_failures, local_failures)
+        except Exception:
+            if local_failures.exists():
+                try:
+                    local_failures.unlink()
+                except OSError:
+                    pass
+            return None
+
+        try:
+            doc = json.loads(local_failures.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+        samples = doc.get("samples") if isinstance(doc, dict) else None
+        if not isinstance(samples, list):
+            return {"failures_path": str(local_failures), "sample_count": 0}
+
+        local_samples_dir = local_dir / "samples"
+        local_samples_dir.mkdir(parents=True, exist_ok=True)
+        downloaded = 0
+
+        sftp = self.open_sftp()
+        try:
+            for item in samples:
+                if not isinstance(item, dict):
+                    continue
+                rel_sample = str(item.get("sample_path") or "").lstrip("/")
+                if not rel_sample:
+                    fname = str(item.get("file_name") or "").strip()
+                    if not fname:
+                        continue
+                    rel_sample = f"samples/{Path(fname).name}"
+                remote_sample = f"{resolved_dir}/{rel_sample}"
+                local_sample = local_samples_dir / Path(rel_sample).name
+                try:
+                    if hasattr(sftp, "get"):
+                        sftp.get(remote_sample, str(local_sample))
+                    elif hasattr(sftp, "getfo"):
+                        with local_sample.open("wb") as fh:
+                            sftp.getfo(remote_sample, fh)
+                    else:
+                        with sftp.open(remote_sample, "rb") as rf:
+                            local_sample.write_bytes(rf.read())
+                    downloaded += 1
+                except Exception:
+                    continue
+        finally:
+            if hasattr(sftp, "close"):
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+
+        if on_status is not None:
+            on_status(
+                f"Pulled {downloaded} failure sample images to results/{local_dir.name}/samples/"
+            )
+        return {
+            "failures_path": str(local_failures),
+            "sample_count": downloaded,
+        }
+
     def detect_python_bin(self) -> str:
         """Return `.venv/bin/python` if present in `self.repo_path`, else `python3`."""
         with self._lock:

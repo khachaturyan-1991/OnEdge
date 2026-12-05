@@ -272,24 +272,31 @@ class BenchmarkCore(ABC):
                 accuracy=accuracy_metrics,
             )
             report_path = save_report(report, self.config.output.dir)
-            self._emit_event(
-                {
-                    "type": "complete",
-                    "run_id": report.run_id,
-                    "report_path": str(report_path),
-                    "summary": {
-                        "latency_p50_ms": latency_metrics.p50_ms if latency_metrics else None,
-                        "latency_p95_ms": latency_metrics.p95_ms if latency_metrics else None,
-                        "latency_p99_ms": latency_metrics.p99_ms if latency_metrics else None,
-                        "latency_fps": latency_metrics.fps if latency_metrics else None,
-                        "soak_fps": soak_metrics.fps if soak_metrics else None,
-                        "peak_temp_c": soak_metrics.peak_temp_c if soak_metrics else None,
-                        "avg_power_w": soak_metrics.avg_power_w if soak_metrics else None,
-                        "fps_per_watt": soak_metrics.fps_per_watt if soak_metrics else None,
-                        "accuracy": accuracy_metrics,
-                    },
-                }
-            )
+            task_artifacts: dict[str, Any] | None = None
+            if "accuracy" in modes:
+                task_artifacts = self._save_task_artifacts(report_path.parent)
+
+            complete_payload: dict[str, Any] = {
+                "type": "complete",
+                "run_id": report.run_id,
+                "report_path": str(report_path),
+                "summary": {
+                    "latency_p50_ms": latency_metrics.p50_ms if latency_metrics else None,
+                    "latency_p95_ms": latency_metrics.p95_ms if latency_metrics else None,
+                    "latency_p99_ms": latency_metrics.p99_ms if latency_metrics else None,
+                    "latency_fps": latency_metrics.fps if latency_metrics else None,
+                    "soak_fps": soak_metrics.fps if soak_metrics else None,
+                    "peak_temp_c": soak_metrics.peak_temp_c if soak_metrics else None,
+                    "avg_power_w": soak_metrics.avg_power_w if soak_metrics else None,
+                    "fps_per_watt": soak_metrics.fps_per_watt if soak_metrics else None,
+                    "accuracy": accuracy_metrics,
+                },
+            }
+            if task_artifacts:
+                complete_payload["artifacts"] = dict(task_artifacts)
+                if "failures_path" in task_artifacts:
+                    complete_payload["failures_path"] = task_artifacts["failures_path"]
+            self._emit_event(complete_payload)
             return report
         except Exception as exc:
             self._emit_event({"type": "error", "message": str(exc)})
@@ -524,6 +531,10 @@ class BenchmarkCore(ABC):
 
     def _setup_task(self) -> None:
         """Optional hook for loading task datasets/annotations when accuracy mode is active."""
+
+    def _save_task_artifacts(self, run_dir: Path) -> dict[str, Any] | None:
+        """Optional hook to persist task-specific artifacts inside `run_dir` after accuracy mode."""
+        return None
 
     def _get_sample_input(self) -> Any:
         """Generate a synthetic sample input matching the configured model/processing pipeline."""
