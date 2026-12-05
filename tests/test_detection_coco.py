@@ -84,6 +84,21 @@ def _install_fake_pycocotools_if_needed() -> None:
         def getCatIds(self) -> list[int]:
             return list(self.cats.keys())
 
+        def loadCats(self, ids: int | list[int]) -> list[dict[str, Any]]:
+            if isinstance(ids, int):
+                ids = [ids]
+            return [self.cats[int(i)] for i in ids if int(i) in self.cats]
+
+        def getAnnIds(self, imgIds: int | list[int] | None = None) -> list[int]:
+            if imgIds is None:
+                return [int(a["id"]) for a in self.anns]
+            wanted = {imgIds} if isinstance(imgIds, int) else {int(i) for i in imgIds}
+            return [int(a["id"]) for a in self.anns if int(a["image_id"]) in wanted]
+
+        def loadAnns(self, ids: int | list[int]) -> list[dict[str, Any]]:
+            wanted = {ids} if isinstance(ids, int) else {int(i) for i in ids}
+            return [a for a in self.anns if int(a["id"]) in wanted]
+
         def loadImgs(self, ids: int | list[int]) -> list[dict[str, Any]]:
             if isinstance(ids, int):
                 ids = [ids]
@@ -262,6 +277,7 @@ class TestDetectionCocoBenchmark(unittest.TestCase):
         images_dir: str | None = None,
         annotations: str | None = None,
         modes: list[str] | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> BenchmarkConfig:
         params: dict[str, Any] = {
             "images_dir": images_dir if images_dir is not None else str(self.images_dir),
@@ -269,6 +285,8 @@ class TestDetectionCocoBenchmark(unittest.TestCase):
         }
         if max_samples is not None:
             params["max_samples"] = max_samples
+        if extra_params:
+            params.update(extra_params)
 
         return BenchmarkConfig(
             run_name="coco_test",
@@ -432,6 +450,57 @@ class TestDetectionCocoBenchmark(unittest.TestCase):
             [(c["desc"], c["unit"], c["disable"]) for c in recorded_calls],
             [("COCO eval", "img", False), ("COCO eval", "img", True)],
         )
+
+    def test_save_failures_writes_json_and_samples_when_enabled_and_skips_when_disabled(self) -> None:
+        # Enable save_failures with a mismatched prediction to force a failure sample
+        cfg_enabled = self._make_config(
+            modes=["accuracy"],
+            extra_params={"save_failures": True, "max_failure_samples": 5, "failure_score_threshold": 0.2},
+        )
+        # Model predicts wrong class (class_id 1 instead of 0) on image 1
+        bad_preds = [
+            (
+                np.array([[10.0, 20.0, 40.0, 60.0]], dtype=np.float32),
+                np.array([0.88], dtype=np.float32),
+                np.array([1], dtype=np.int64),
+            ),
+            (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            ),
+        ]
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _MockDetectorModel(
+                p, processing=processing, detections_by_call=bad_preds
+            ),
+        ):
+            report_on = DetectionCocoBenchmark(cfg_enabled).run()
+
+        run_dir_on = Path(cfg_enabled.output.dir) / report_on.run_id
+        failures_file = run_dir_on / "failures.json"
+        self.assertTrue(failures_file.is_file())
+        doc = json.loads(failures_file.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(doc["samples"]), 1)
+        first_sample = doc["samples"][0]
+        self.assertTrue((run_dir_on / first_sample["sample_path"]).is_file())
+
+        cfg_disabled = self._make_config(
+            modes=["accuracy"],
+            extra_params={"save_failures": False},
+        )
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _MockDetectorModel(
+                p, processing=processing, detections_by_call=bad_preds
+            ),
+        ):
+            report_off = DetectionCocoBenchmark(cfg_disabled).run()
+
+        run_dir_off = Path(cfg_disabled.output.dir) / report_off.run_id
+        self.assertFalse((run_dir_off / "failures.json").exists())
+        self.assertFalse((run_dir_off / "samples").exists())
 
 
 if __name__ == "__main__":

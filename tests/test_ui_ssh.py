@@ -9,7 +9,13 @@ import threading
 import time
 import unittest
 
-from ui.app import is_loopback_address, is_request_authorized, resolve_runtime_bind_config
+from ui.app import (
+    _safe_run_dir,
+    _safe_sample_path,
+    is_loopback_address,
+    is_request_authorized,
+    resolve_runtime_bind_config,
+)
 from ui.components import load_theme_head_html
 from ui.ssh_client import (
     SSHCommandRunningError,
@@ -424,6 +430,73 @@ class TestSSHSession(unittest.TestCase):
         session2.connect("root@192.168.1.50", repo_path="~/.onedge_runner", auto_sync=False)
         self.assertEqual(session2.detect_python_bin(), "python3")
         session2.disconnect()
+
+    def test_pull_failure_artifacts_downloads_json_and_samples(self) -> None:
+        import json as _json
+
+        failures_doc = {
+            "run_id": "run1",
+            "score_threshold": 0.2,
+            "summary": {"evaluated_images": 1, "total_cls": 1, "total_loc": 0, "total_fn": 1, "total_fp": 0},
+            "samples": [
+                {"image_id": 139, "file_name": "000000000139.jpg", "sample_path": "samples/000000000139.jpg"}
+            ],
+        }
+
+        class _FailureSFTP:
+            def __init__(self) -> None:
+                self.files: dict[str, bytes] = {
+                    "/home/npu/.onedge_runner/results/run1/failures.json": _json.dumps(failures_doc).encode("utf-8"),
+                    "/home/npu/.onedge_runner/results/run1/samples/000000000139.jpg": b"jpeg-bytes",
+                }
+                self.closed = False
+
+            def get(self, remotepath: str, localpath: str) -> None:
+                if remotepath not in self.files:
+                    raise FileNotFoundError(remotepath)
+                Path(localpath).write_bytes(self.files[remotepath])
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_sftp = _FailureSFTP()
+
+        class _FailureClient(_FakeSSHClient):
+            def __init__(self) -> None:
+                super().__init__()
+                class _CustomTransport(_FakeTransport):
+                    def open_session(self) -> _FakeChannel:
+                        class _CmdCh(_FakeChannel):
+                            def exec_command(self, command: str) -> None:
+                                if 'printf "%s\\n" "$HOME"' in command:
+                                    self._stdout_queue = deque([b"/home/npu\n"])
+                        return _CmdCh()
+                self.transport = _CustomTransport(active=False)
+
+            def open_sftp(self) -> _FailureSFTP:  # type: ignore[override]
+                return fake_sftp
+
+        session = SSHSession(client_factory=_FailureClient, poll_interval_s=0.001)
+        session.connect("root@192.168.1.50", repo_path="~/.onedge_runner", auto_sync=False)
+        statuses: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_run = Path(tmp) / "results" / "run1"
+            res = session.pull_failure_artifacts("results/run1", local_run, on_status=statuses.append)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["sample_count"], 1)
+            self.assertTrue((local_run / "failures.json").is_file())
+            self.assertEqual((local_run / "samples" / "000000000139.jpg").read_bytes(), b"jpeg-bytes")
+            self.assertTrue(any("Pulled 1 failure sample images" in s for s in statuses))
+
+            # Path traversal guard checks
+            with self.assertRaises(ValueError):
+                _safe_run_dir(Path(tmp) / "results", "../etc")
+            with self.assertRaises(ValueError):
+                _safe_sample_path(local_run, "../../secret")
+
+        session.disconnect()
 
 
 class TestUISecurityAndIsolation(unittest.TestCase):
