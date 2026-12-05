@@ -96,6 +96,7 @@ class TestYoloV7Processing(unittest.TestCase):
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
         self.assertIs(get_processing("yolov7"), YoloV7)
+        self.assertIs(get_processing("yolo_3head"), YoloV7)
         self.assertIs(YoloV7_ONNX, YoloV7)
 
     def test_preprocess_letterbox_shape_and_normalization_modes(self) -> None:
@@ -111,9 +112,9 @@ class TestYoloV7Processing(unittest.TestCase):
         proc_raw = YoloV7({"image_size": [640, 640], "input_normalized_in_model": True})
         out_raw = proc_raw.preprocess(img_bgr)
         self.assertEqual(out_raw.shape, (1, 3, 640, 640))
-        self.assertEqual(out_raw.dtype, np.float32)
-        self.assertGreater(float(out_raw.max()), 100.0)
-        self.assertLessEqual(float(out_raw.max()), 255.0)
+        self.assertEqual(out_raw.dtype, np.uint8)
+        self.assertGreater(int(out_raw.max()), 100)
+        self.assertLessEqual(int(out_raw.max()), 255)
 
     def _make_synthetic_heads(self) -> list[np.ndarray]:
         # Default logits strongly negative (-20.0) -> sigmoid ~ 0.0
@@ -191,6 +192,140 @@ class TestYoloV7Processing(unittest.TestCase):
         np.testing.assert_allclose(b2, ref_boxes, atol=1e-5)
         np.testing.assert_allclose(s2, ref_scores, atol=1e-5)
         np.testing.assert_array_equal(c2, ref_cls)
+
+        # Dict of 3 NHWC heads in 20/40/80 order (e.g. HailoRT raw output dict)
+        heads_dict = {
+            "yolov7/conv_20": heads_nhwc_batchless[0],
+            "yolov7/conv_40": heads_nhwc_batchless[1],
+            "yolov7/conv_80": heads_nhwc_batchless[2],
+        }
+        proc_dict = YoloV7()
+        proc_dict.preprocess(img)
+        b3, s3, c3 = proc_dict.postprocess(heads_dict)
+        np.testing.assert_allclose(b3, ref_boxes, atol=1e-5)
+        np.testing.assert_allclose(s3, ref_scores, atol=1e-5)
+        np.testing.assert_array_equal(c3, ref_cls)
+
+    def test_apply_sigmoid_false_matches_raw_logits(self) -> None:
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        raw_heads = self._make_synthetic_heads()
+        prob_heads = [1.0 / (1.0 + np.exp(-np.clip(h, -60.0, 60.0))) for h in raw_heads]
+
+        proc_logits = YoloV7({"score_threshold": 0.25, "apply_sigmoid": True})
+        proc_logits.preprocess(img)
+        b_raw, s_raw, c_raw = proc_logits.postprocess(raw_heads)
+
+        proc_probs = YoloV7({"score_threshold": 0.25, "apply_sigmoid": False})
+        proc_probs.preprocess(img)
+        b_prob, s_prob, c_prob = proc_probs.postprocess(prob_heads)
+
+        np.testing.assert_allclose(b_prob, b_raw, atol=1e-5)
+        np.testing.assert_allclose(s_prob, s_raw, atol=1e-5)
+        np.testing.assert_array_equal(c_prob, c_raw)
+
+        # Also check dict in 80/40/20 order
+        heads_dict_80_40_20 = {
+            "yolov7/conv_80": raw_heads[0][0].transpose(1, 2, 0, 3).reshape(80, 80, 255),
+            "yolov7/conv_40": raw_heads[1][0].transpose(1, 2, 0, 3).reshape(40, 40, 255),
+            "yolov7/conv_20": raw_heads[2][0].transpose(1, 2, 0, 3).reshape(20, 20, 255),
+        }
+        b_dict_80, s_dict_80, c_dict_80 = proc_logits.postprocess(heads_dict_80_40_20)
+        np.testing.assert_allclose(b_dict_80, b_raw, atol=1e-5)
+        np.testing.assert_allclose(s_dict_80, s_raw, atol=1e-5)
+        np.testing.assert_array_equal(c_dict_80, c_raw)
+
+    def test_single_raw_flat_output_dynamic_size_and_classes(self) -> None:
+        # Non-default image_size=(416, 416) and num_classes=10 -> grids 52x52, 26x26, 13x13
+        cfg = {"image_size": [416, 416], "num_classes": 10, "score_threshold": 0.25}
+        c_dim = 5 + 10
+        heads = [
+            np.full((1, 3, 52, 52, c_dim), -20.0, dtype=np.float32),
+            np.full((1, 3, 26, 26, c_dim), -20.0, dtype=np.float32),
+            np.full((1, 3, 13, 13, c_dim), -20.0, dtype=np.float32),
+        ]
+        # Object on stride-16 head (26x26), anchor 1, grid (12, 13)
+        heads[1][0, 1, 13, 12, 0:4] = 0.0
+        heads[1][0, 1, 13, 12, 4] = _inv_sigmoid(0.9)
+        heads[1][0, 1, 13, 12, 5 + 3] = _inv_sigmoid(0.85)
+
+        img = np.zeros((312, 416, 3), dtype=np.uint8)
+        proc_3h = YoloV7(cfg)
+        proc_3h.preprocess(img)
+        ref_b, ref_s, ref_c = proc_3h.postprocess(heads)
+
+        flat_1d = np.concatenate([h.reshape(-1) for h in heads], axis=0)
+        proc_1d = YoloV7(cfg)
+        proc_1d.preprocess(img)
+        split_heads = proc_1d._split_raw_heads(flat_1d)
+        self.assertEqual(
+            [tuple(h.shape) for h in split_heads],
+            [(1, 3, 52, 52, 15), (1, 3, 26, 26, 15), (1, 3, 13, 13, 15)],
+        )
+        b_1d, s_1d, c_1d = proc_1d.postprocess([flat_1d])
+        np.testing.assert_allclose(b_1d, ref_b, atol=1e-5)
+        np.testing.assert_allclose(s_1d, ref_s, atol=1e-5)
+        np.testing.assert_array_equal(c_1d, ref_c)
+
+        # (1, L) 2D buffer
+        flat_2d = flat_1d[None, :]
+        b_2d, s_2d, c_2d = proc_1d.postprocess(flat_2d)
+        np.testing.assert_allclose(b_2d, ref_b, atol=1e-5)
+        np.testing.assert_allclose(s_2d, ref_s, atol=1e-5)
+        np.testing.assert_array_equal(c_2d, ref_c)
+
+        # Size mismatch raises clear ValueError
+        with self.assertRaises(ValueError):
+            proc_1d._split_raw_heads(flat_1d[:-1])
+
+    def test_single_already_decoded_output_nms_and_rescale(self) -> None:
+        # 480x640 image letterboxed to 640x640: scale=1.0, pad_x=0, pad_y=80
+        proc = YoloV7({"image_size": [640, 640], "score_threshold": 0.25, "iou_threshold": 0.45})
+        proc.preprocess(np.zeros((480, 640, 3), dtype=np.uint8))
+
+        out = np.zeros((1, 25200, 85), dtype=np.float32)
+        # Box 0: class 2, high score, padded [200, 180, 300, 280] -> orig [200, 100, 300, 200]
+        out[0, 0, 0:4] = [250.0, 230.0, 100.0, 100.0]
+        out[0, 0, 4] = 0.9
+        out[0, 0, 5 + 2] = 0.8  # score 0.72
+        # Box 1: class 2, overlapping with Box 0, lower score -> suppressed by NMS
+        out[0, 1, 0:4] = [252.0, 232.0, 100.0, 100.0]
+        out[0, 1, 4] = 0.8
+        out[0, 1, 5 + 2] = 0.7  # score 0.56
+        # Box 2: class 5, same location as Box 0 -> kept by class-aware NMS
+        out[0, 2, 0:4] = [250.0, 230.0, 100.0, 100.0]
+        out[0, 2, 4] = 0.85
+        out[0, 2, 5 + 5] = 0.6  # score 0.51
+
+        boxes, scores, class_ids = proc.postprocess([out])
+        self.assertEqual(boxes.shape, (2, 4))
+        np.testing.assert_allclose(
+            boxes,
+            np.array([[200.0, 100.0, 300.0, 200.0], [200.0, 100.0, 300.0, 200.0]], dtype=np.float32),
+            atol=1e-4,
+        )
+        np.testing.assert_allclose(scores, np.array([0.72, 0.51], dtype=np.float32), atol=1e-5)
+        np.testing.assert_array_equal(class_ids, np.array([2, 5], dtype=np.int64))
+
+    def test_explicit_single_output_decoded_false_override(self) -> None:
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        raw_heads = self._make_synthetic_heads()
+
+        proc_ref = YoloV7({"image_size": [640, 640], "score_threshold": 0.25})
+        proc_ref.preprocess(img)
+        ref_b, ref_s, ref_c = proc_ref.postprocess(raw_heads)
+
+        # Reshape raw heads into (1, 25200, 85) and force raw splitting via single_output_decoded=False
+        raw_concat = np.concatenate([h.reshape(-1) for h in raw_heads], axis=0).reshape(1, 25200, 85)
+        proc_raw = YoloV7({
+            "image_size": [640, 640],
+            "score_threshold": 0.25,
+            "single_output_decoded": False,
+        })
+        proc_raw.preprocess(img)
+        b_out, s_out, c_out = proc_raw.postprocess([raw_concat])
+        np.testing.assert_allclose(b_out, ref_b, atol=1e-5)
+        np.testing.assert_allclose(s_out, ref_s, atol=1e-5)
+        np.testing.assert_array_equal(c_out, ref_c)
 
     def test_class_aware_nms(self) -> None:
         boxes = np.array(

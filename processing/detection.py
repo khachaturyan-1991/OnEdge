@@ -260,6 +260,11 @@ class YoloV7(ProcessingCore):
             params.get("input_normalized_in_model", False)
         )
         self._explicit_input_normalized: bool = "input_normalized_in_model" in params
+        self.apply_sigmoid: bool = bool(params.get("apply_sigmoid", True))
+        raw_single_decoded = params.get("single_output_decoded", None)
+        self.single_output_decoded: bool | None = (
+            None if raw_single_decoded is None else bool(raw_single_decoded)
+        )
 
         raw_anchors = params.get("anchors") or _DEFAULT_YOLOV7_ANCHORS
         self.anchors: dict[int, np.ndarray] = {
@@ -291,9 +296,10 @@ class YoloV7(ProcessingCore):
             letterbox=self.letterbox,
             pad_value=self.pad_value,
         )
-        arr = img.astype(np.float32)
-        if not self.input_normalized_in_model:
-            arr /= 255.0
+        if self.input_normalized_in_model:
+            arr = img.astype(np.uint8, copy=False)
+        else:
+            arr = img.astype(np.float32) / 255.0
         arr = np.transpose(arr, (2, 0, 1))
         return np.ascontiguousarray(arr[None, ...])
 
@@ -345,7 +351,7 @@ class YoloV7(ProcessingCore):
             )
 
         anchors = self.anchors[stride]
-        probs = _sigmoid(norm)
+        probs = _sigmoid(norm) if self.apply_sigmoid else norm
 
         grid_y, grid_x = np.meshgrid(
             np.arange(H, dtype=np.float32),
@@ -389,17 +395,101 @@ class YoloV7(ProcessingCore):
     def _rescale_boxes(self, boxes: np.ndarray) -> np.ndarray:
         return _rescale_xyxy_boxes(boxes, self._last_meta)
 
-    def postprocess(
-        self, outputs: Sequence[np.ndarray]
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if len(outputs) == 1 and np.asarray(outputs[0]).ndim == 1:
-            outputs = self.split_yolov7_heads(np.asarray(outputs[0]))
+    def _raw_head_shapes(self) -> list[tuple[int, int, int, int, int]]:
+        target_h, target_w = self.image_size
+        c_dim = 5 + self.num_classes
+        shapes: list[tuple[int, int, int, int, int]] = []
+        for stride in sorted(self.anchors.keys()):
+            if stride <= 0 or target_h % stride != 0 or target_w % stride != 0:
+                raise ValueError(
+                    f"Image size {self.image_size} is not divisible by anchor stride {stride}"
+                )
+            a_dim = int(len(self.anchors[stride]))
+            shapes.append((1, a_dim, target_h // stride, target_w // stride, c_dim))
+        return shapes
 
+    def _split_raw_heads(self, tensor: np.ndarray) -> list[np.ndarray]:
+        arr = np.asarray(tensor, dtype=np.float32)
+        flat = arr.reshape(-1)
+        shapes = self._raw_head_shapes()
+        expected_size = sum(int(np.prod(s)) for s in shapes)
+        if flat.size != expected_size:
+            raise ValueError(
+                f"Cannot split raw YOLO output of size {flat.size}; "
+                f"expected {expected_size} elements for shapes {shapes}"
+            )
+        outputs: list[np.ndarray] = []
+        offset = 0
+        for shape in shapes:
+            size = int(np.prod(shape))
+            outputs.append(flat[offset : offset + size].reshape(shape))
+            offset += size
+        return outputs
+
+    def _is_single_output_decoded(self, output: np.ndarray) -> bool:
+        if self.single_output_decoded is not None:
+            return self.single_output_decoded
+        arr = np.asarray(output)
+        c_dim = 5 + self.num_classes
+        if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == c_dim:
+            return True
+        if arr.ndim == 2 and arr.shape[1] == c_dim and arr.shape[0] != 1:
+            return True
+        return False
+
+    def _decode_single_output(
+        self, output: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        arr = np.asarray(output, dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        c_dim = 5 + self.num_classes
+        if arr.ndim != 2 or arr.shape[1] != c_dim:
+            raise ValueError(
+                f"Unsupported single-output YOLO shape {np.asarray(output).shape}; "
+                f"expected (N, {c_dim}) or (1, N, {c_dim})"
+            )
+        if arr.shape[0] == 0:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
+
+        xywh = arr[:, 0:4]
+        obj = arr[:, 4]
+        cls = arr[:, 5:]
+        class_ids = np.argmax(cls, axis=-1)
+        scores = obj * np.max(cls, axis=-1)
+
+        mask = scores >= self.score_threshold
+        if not np.any(mask):
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
+
+        xywh = xywh[mask]
+        cx = xywh[:, 0]
+        cy = xywh[:, 1]
+        half_w = xywh[:, 2] * 0.5
+        half_h = xywh[:, 3] * 0.5
+        boxes = np.stack((cx - half_w, cy - half_h, cx + half_w, cy + half_h), axis=-1)
+        return (
+            boxes.astype(np.float32, copy=False),
+            scores[mask].astype(np.float32, copy=False),
+            class_ids[mask].astype(np.int64, copy=False),
+        )
+
+    def _decode_heads_list(
+        self, heads: Sequence[np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         all_boxes: list[np.ndarray] = []
         all_scores: list[np.ndarray] = []
         all_classes: list[np.ndarray] = []
 
-        for head in outputs:
+        for head in heads:
             b, s, c = self._decode_head(head)
             if s.size > 0:
                 all_boxes.append(b)
@@ -413,9 +503,45 @@ class YoloV7(ProcessingCore):
                 np.empty((0,), dtype=np.int64),
             )
 
-        boxes = np.concatenate(all_boxes, axis=0)
-        scores = np.concatenate(all_scores, axis=0)
-        class_ids = np.concatenate(all_classes, axis=0)
+        return (
+            np.concatenate(all_boxes, axis=0),
+            np.concatenate(all_scores, axis=0),
+            np.concatenate(all_classes, axis=0),
+        )
+
+    def postprocess(
+        self, outputs: Sequence[np.ndarray] | dict[str, np.ndarray] | np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if isinstance(outputs, dict):
+            head_list = list(outputs.values())
+        elif isinstance(outputs, np.ndarray):
+            head_list = [outputs]
+        else:
+            head_list = list(outputs)
+
+        if len(head_list) == 0:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
+
+        if len(head_list) == 1:
+            single = head_list[0]
+            if self._is_single_output_decoded(single):
+                boxes, scores, class_ids = self._decode_single_output(single)
+            else:
+                raw_heads = self._split_raw_heads(single)
+                boxes, scores, class_ids = self._decode_heads_list(raw_heads)
+        else:
+            boxes, scores, class_ids = self._decode_heads_list(head_list)
+
+        if scores.size == 0:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int64),
+            )
 
         keep = _nms_boxes(boxes, scores, class_ids, self.iou_threshold)
         boxes = self._rescale_boxes(boxes[keep]).astype(np.float32, copy=False)
@@ -490,6 +616,11 @@ class YoloV8(ProcessingCore):
             params.get("input_normalized_in_model", False)
         )
         self._explicit_input_normalized: bool = "input_normalized_in_model" in params
+        self.apply_sigmoid: bool = bool(params.get("apply_sigmoid", True))
+        raw_single_decoded = params.get("single_output_decoded", None)
+        self.single_output_decoded: bool | None = (
+            None if raw_single_decoded is None else bool(raw_single_decoded)
+        )
 
     def configure_io(
         self,
