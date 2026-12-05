@@ -153,7 +153,27 @@ class LoadCore(ABC):
         self._load_io_details()
         self._resolve_input_layout()
         self._prepare_output_order()
+        self.processing.configure_io(
+            input_details=dict(self.input_details),
+            output_details=dict(self.output_details),
+            input_dtypes=self._collect_input_dtypes(),
+            target_input_layout=self._target_input_layout,
+        )
         self._state = ModelState.LOADED
+
+    def _collect_input_dtypes(self) -> dict[str, Any]:
+        input_dtypes = getattr(self, "input_dtypes", None)
+        if isinstance(input_dtypes, dict) and input_dtypes:
+            return dict(input_dtypes)
+        input_dtype = getattr(self, "input_dtype", None)
+        if input_dtype is not None:
+            first_name = (
+                next(iter(self.input_details))
+                if self.input_details
+                else "input"
+            )
+            return {first_name: input_dtype}
+        return {}
 
     def _resolve_input_layout(self) -> None:
         if self._config_target_input_layout is None and self.input_details:

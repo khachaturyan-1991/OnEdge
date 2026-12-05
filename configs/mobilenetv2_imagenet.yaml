@@ -5,8 +5,6 @@ model:
 
 processing:
   name: mobilenetv2
-  params:
-    image_size: [3, 224, 224]
 
 dataset:
   format: synthetic

@@ -5,7 +5,12 @@ from typing import Any, List, Sequence
 import cv2
 import numpy as np
 
-from processing.processing_core import EmptyProcessing, ProcessingCore
+from processing.processing_core import (
+    EmptyProcessing,
+    ProcessingCore,
+    extract_hw_from_input_details,
+    infer_input_is_uint8,
+)
 
 yolo_class_map = {
     0: "person",
@@ -245,6 +250,7 @@ class YoloV7(ProcessingCore):
         )
 
         self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
+        self._explicit_image_size: bool = params.get("image_size") is not None
         self.score_threshold: float = float(params.get("score_threshold", 0.25))
         self.iou_threshold: float = float(params.get("iou_threshold", 0.45))
         self.num_classes: int = int(params.get("num_classes", 80))
@@ -253,6 +259,7 @@ class YoloV7(ProcessingCore):
         self.input_normalized_in_model: bool = bool(
             params.get("input_normalized_in_model", False)
         )
+        self._explicit_input_normalized: bool = "input_normalized_in_model" in params
 
         raw_anchors = params.get("anchors") or _DEFAULT_YOLOV7_ANCHORS
         self.anchors: dict[int, np.ndarray] = {
@@ -260,6 +267,22 @@ class YoloV7(ProcessingCore):
             for stride, pairs in raw_anchors.items()
         }
         self._last_meta: tuple[int, int, float, float, float | None] | None = None
+
+    def configure_io(
+        self,
+        input_details: dict[str, Any],
+        output_details: dict[str, Any],
+        input_dtypes: dict[str, Any] | None = None,
+        target_input_layout: str | None = None,
+    ) -> None:
+        if not self._explicit_image_size:
+            hw = extract_hw_from_input_details(input_details, target_input_layout)
+            if hw is not None:
+                self.image_size = hw
+        if not self._explicit_input_normalized:
+            is_u8 = infer_input_is_uint8(input_dtypes)
+            if is_u8 is not None:
+                self.input_normalized_in_model = is_u8
 
     def preprocess(self, x: np.ndarray) -> np.ndarray:
         img, self._last_meta = _letterbox_rgb(
@@ -448,16 +471,50 @@ class YoloV8(ProcessingCore):
     output_layout: str | None = "NHWC"
 
     def __init__(self, config: dict | None = None):
-        super().__init__()
-        self.image_size = config["processing"]["image_size"][:2]
-        self.score_th = config["processing"]["score_threshold"]
-        self.iou_th = config["processing"]["iou_threshold"]
+        super().__init__(config)
+        cfg = config or {}
+        params = (
+            cfg["processing"]
+            if isinstance(cfg.get("processing"), dict)
+            else cfg
+        )
+        self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
+        self._explicit_image_size: bool = params.get("image_size") is not None
+        self.score_th: float = float(
+            params.get("score_threshold", params.get("conf_thres", 0.25))
+        )
+        self.iou_th: float = float(
+            params.get("iou_threshold", params.get("iou_thres", 0.45))
+        )
+        self.input_normalized_in_model: bool = bool(
+            params.get("input_normalized_in_model", False)
+        )
+        self._explicit_input_normalized: bool = "input_normalized_in_model" in params
+
+    def configure_io(
+        self,
+        input_details: dict[str, Any],
+        output_details: dict[str, Any],
+        input_dtypes: dict[str, Any] | None = None,
+        target_input_layout: str | None = None,
+    ) -> None:
+        if not self._explicit_image_size:
+            hw = extract_hw_from_input_details(input_details, target_input_layout)
+            if hw is not None:
+                self.image_size = hw
+        if not self._explicit_input_normalized:
+            is_u8 = infer_input_is_uint8(input_dtypes)
+            if is_u8 is not None:
+                self.input_normalized_in_model = is_u8
 
     def preprocess(self, x: np.ndarray) -> np.ndarray:
         img = cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
-        img = cv2.resize(img, self.image_size)
-        img = img.astype(np.float32) / 255.0
-        return np.expand_dims(img, axis=0)
+        img = cv2.resize(img, (self.image_size[1], self.image_size[0]))
+        if self.input_normalized_in_model:
+            arr = img.astype(np.uint8, copy=False)
+        else:
+            arr = img.astype(np.float32) / 255.0
+        return np.expand_dims(arr, axis=0)
 
     def postprocess(self, x: List):
         boxes = x[2].reshape(-1, 4)
@@ -553,6 +610,7 @@ class HailoNms(ProcessingCore):
         )
 
         self.image_size: tuple[int, int] = _parse_image_size(params.get("image_size"))
+        self._explicit_image_size: bool = params.get("image_size") is not None
         self.score_threshold: float = float(params.get("score_threshold", 0.2))
         self.num_classes: int = int(params.get("num_classes", 80))
         self.letterbox: bool = bool(params.get("letterbox", True))
@@ -560,7 +618,24 @@ class HailoNms(ProcessingCore):
         self.input_normalized_in_model: bool = bool(
             params.get("input_normalized_in_model", True)
         )
+        self._explicit_input_normalized: bool = "input_normalized_in_model" in params
         self._last_meta: tuple[int, int, float, float, float | None] | None = None
+
+    def configure_io(
+        self,
+        input_details: dict[str, Any],
+        output_details: dict[str, Any],
+        input_dtypes: dict[str, Any] | None = None,
+        target_input_layout: str | None = None,
+    ) -> None:
+        if not self._explicit_image_size:
+            hw = extract_hw_from_input_details(input_details, target_input_layout)
+            if hw is not None:
+                self.image_size = hw
+        if not self._explicit_input_normalized:
+            is_u8 = infer_input_is_uint8(input_dtypes)
+            if is_u8 is not None:
+                self.input_normalized_in_model = is_u8
 
     def preprocess(self, x: np.ndarray) -> np.ndarray:
         img, self._last_meta = _letterbox_rgb(

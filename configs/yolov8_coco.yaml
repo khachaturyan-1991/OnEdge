@@ -6,7 +6,6 @@ model:
 processing:
   name: yolov8
   params:
-    image_size: [3, 640, 640]
     conf_thres: 0.25
     iou_thres: 0.45
 
