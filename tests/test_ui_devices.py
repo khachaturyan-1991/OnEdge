@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ui import DeviceStore, SavedDevice
+from ui import DeviceStore, SavedDevice, SSHSession, parse_ssh_target
 from ui.devices import slugify_device_id
 
 
@@ -134,6 +134,33 @@ class TestSavedDeviceAndStore(unittest.TestCase):
                     self.assertNotIn(alias.name.split(".")[0], forbidden)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], forbidden)
+
+    def test_ssh_target_parsing_and_session_remote_dir_sync(self) -> None:
+        username, host, port = parse_ssh_target(
+            "ruben@192.168.178.94:2222",
+            default_username="root",
+            default_port=22,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "results" / ".onedge_devices.json")
+            saved = store.upsert_device(
+                SavedDevice(
+                    id="",
+                    name="RPi5 Hailo",
+                    host=host,
+                    port=port,
+                    username=username,
+                    remote_dir="/home/ruben/.onedge_runner",
+                )
+            )
+            self.assertEqual(saved.host, "192.168.178.94")
+            self.assertEqual(saved.port, 2222)
+            self.assertEqual(saved.username, "ruben")
+            self.assertEqual(saved.label, "RPi5 Hailo — ruben@192.168.178.94")
+
+            session = SSHSession()
+            session.set_remote_dir(saved.remote_dir)
+            self.assertEqual(session.repo_path, "/home/ruben/.onedge_runner")
 
 
 if __name__ == "__main__":
