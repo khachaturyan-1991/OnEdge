@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ui.deps import CORE_IMPORTS, resolve_required_deps
+from ui.devices import DeviceStore, SavedDevice
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     EVENT_PREFIX,
@@ -31,10 +32,12 @@ __all__ = [
     "CommandResult",
     "CORE_IMPORTS",
     "DEFAULT_REMOTE_REPO_PATH",
+    "DeviceStore",
     "EVENT_PREFIX",
     "EXCLUDE_DIRS",
     "EXCLUDE_SUFFIXES",
     "RUNTIME_INCLUDE",
+    "SavedDevice",
     "SSHCommandRunningError",
     "SSHConnectionConfig",
     "SSHConnectionError",

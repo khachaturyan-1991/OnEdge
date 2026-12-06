@@ -486,6 +486,42 @@ div, header, main, section, nav, form, label, input, button, textarea, a, span, 
     }
 }
 
+/* ── Saved Device Toolbar & Modal (Card 1) ─────────────────── */
+.icon-action-btn.q-btn:not(.q-btn--round) {
+    padding-inline: 10px !important;
+    min-width: 40px !important;
+    min-height: 40px !important;
+}
+
+dialog:modal,
+.q-dialog__inner {
+    overscroll-behavior: contain;
+}
+
+dialog::backdrop,
+.q-dialog__backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+}
+
+.onedge-modal-card {
+    width: min(440px, 92vw);
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    padding: 24px;
+    box-shadow: var(--shadow-lg);
+    color: var(--text-primary);
+}
+
+.modal-actions-row {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 20px;
+}
+
 /* ── Benchmark Runner Panel (v2) ─────────────────────────────── */
 .benchmark-toolbar {
     display: flex;

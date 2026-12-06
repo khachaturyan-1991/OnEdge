@@ -21,12 +21,14 @@ from typing import Any
 from urllib.parse import quote
 
 from ui.components import autoscroll_log_textarea, inject_theme, render_header
+from ui.devices import DeviceStore, SavedDevice
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     SSHConnectionConfig,
     SSHError,
     SSHSession,
     TerminalStreamBuffer,
+    format_remote_dir_expr,
     parse_event_line,
     parse_ssh_target,
 )
@@ -273,6 +275,11 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
         session = SSHSession()
         _register_session(session)
         client.on_disconnect(lambda: _unregister_session(session))
+        device_store = DeviceStore()
+        device_state: dict[str, Any] = {
+            "devices": {},
+            "suppress_select": False,
+        }
 
         log_buffer = TerminalStreamBuffer()
         buffer_lock = threading.Lock()
@@ -374,6 +381,73 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                                 .props('role="status" aria-live="polite" translate="no"')
                             )
                             card_conn_pill = ui.label("● Disconnected").classes("save-indicator")
+
+                    with ui.element("div").classes("benchmark-toolbar"):
+                        with ui.element("div").classes("field-stack benchmark-preset-wrap"):
+                            ui.html(
+                                '<label for="saved-device-select" class="field-label">'
+                                "Saved Device"
+                                "</label>"
+                            )
+                            device_select = (
+                                ui.select(
+                                    options={},
+                                    value=None,
+                                    with_input=False,
+                                    clearable=True,
+                                )
+                                .props('outlined dense input-id="saved-device-select"')
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("command-buttons-group"):
+                            save_device_btn = (
+                                ui.button(icon="bookmark_add")
+                                .props('outline aria-label="Save current board"')
+                                .classes("icon-action-btn")
+                            )
+                            with save_device_btn:
+                                ui.tooltip("Save current board")
+
+                            delete_device_btn = (
+                                ui.button(icon="delete_outline")
+                                .props('outline color=negative aria-label="Delete selected device"')
+                                .classes("icon-action-btn")
+                            )
+                            with delete_device_btn:
+                                ui.tooltip("Delete selected device")
+
+                    with ui.dialog().props('aria-labelledby="save-device-dialog-title"') as save_device_dialog:
+                        with ui.element("div").classes("onedge-modal-card"):
+                            ui.html(
+                                '<h2 id="save-device-dialog-title" class="config-section-title" style="margin-bottom: 12px;">'
+                                '<span class="material-icons" aria-hidden="true">bookmark_add</span>'
+                                "Save Device Profile"
+                                "</h2>"
+                            )
+                            with ui.element("div").classes("field-stack"):
+                                ui.html('<label for="save-device-name" class="field-label">Device Name</label>')
+                                ui.html(
+                                    '<span id="save-device-hint" class="field-hint">'
+                                    "Saves host, port, username, SSH key path, and remote path. Passwords are never stored."
+                                    "</span>"
+                                )
+                                device_name_input = (
+                                    ui.input(placeholder="e.g., RPi5 Hailo-8L…")
+                                    .props(
+                                        'outlined dense autofocus input-id="save-device-name" name="device_name" '
+                                        'aria-describedby="save-device-hint" enterkeyhint="done" autocomplete="off"'
+                                    )
+                                    .classes("w-full")
+                                )
+                                save_device_error = (
+                                    ui.label("")
+                                    .classes("connection-feedback error")
+                                    .props('role="alert"')
+                                )
+                                save_device_error.set_visibility(False)
+                            with ui.element("div").classes("modal-actions-row"):
+                                cancel_save_device_btn = ui.button("Cancel").props("outline")
+                                confirm_save_device_btn = ui.button("Save", icon="check").props("color=primary")
 
                     with ui.element("div").classes("connection-grid"):
                         with ui.element("div").classes("field-stack"):
@@ -1239,6 +1313,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             resync_btn.set_enabled(connected and not busy)
             setup_env_btn.set_enabled(connected and not busy)
 
+            device_select.set_enabled(not busy)
+            save_device_btn.set_enabled(not busy)
+            delete_device_btn.set_enabled(bool(device_select.value) and not busy)
+
             host_input.set_enabled(not busy)
             port_input.set_enabled(not busy)
             user_input.set_enabled(not busy)
@@ -1268,6 +1346,145 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 return False
 
         remote_dir_input.on("blur", lambda _e: sync_remote_dir_from_field())
+
+        def _refresh_device_options(selected_id: str | None = None) -> None:
+            devices = device_store.list_devices()
+            device_state["devices"] = {d.id: d for d in devices}
+            device_select.options = {d.id: d.label for d in devices}
+            chosen = selected_id if (selected_id and selected_id in device_state["devices"]) else None
+            device_state["suppress_select"] = True
+            try:
+                device_select.value = chosen
+                device_select.update()
+            finally:
+                device_state["suppress_select"] = False
+
+        def _parse_current_board_fields() -> tuple[str, str, int, str, str]:
+            raw_host = str(host_input.value or "").strip()
+            if not raw_host:
+                raise ValueError("Enter the target board SSH host or user@host before saving.")
+            try:
+                default_p = int(port_input.value or 22)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("SSH Port must be a valid integer between 1 and 65535.") from exc
+            if not (1 <= default_p <= 65535):
+                raise ValueError("SSH Port must be between 1 and 65535.")
+
+            default_u = str(user_input.value or "").strip() or "root"
+            username, host, port = parse_ssh_target(
+                raw_host,
+                default_username=default_u,
+                default_port=default_p,
+            )
+            key_path = str(key_input.value or "").strip()
+            remote_dir = str(remote_dir_input.value or "").strip() or DEFAULT_REMOTE_REPO_PATH
+            format_remote_dir_expr(remote_dir)
+            return username, host, port, key_path, remote_dir
+
+        def handle_open_save_device_dialog() -> None:
+            try:
+                username, host, _port, _key, _rdir = _parse_current_board_fields()
+            except ValueError as exc:
+                conn_feedback.set_text(str(exc))
+                conn_feedback.classes(replace="connection-feedback error")
+                host_input.run_method("focus")
+                return
+
+            selected_id = str(device_select.value or "").strip()
+            existing_dev = device_state["devices"].get(selected_id)
+            suggested_name = existing_dev.name if existing_dev is not None else f"{username}@{host}"
+
+            device_name_input.set_value(suggested_name)
+            save_device_error.set_text("")
+            save_device_error.set_visibility(False)
+            save_device_dialog.open()
+
+        def handle_confirm_save_device() -> None:
+            dev_name = str(device_name_input.value or "").strip()
+            if not dev_name:
+                save_device_error.set_text("Enter a display name for this device.")
+                save_device_error.set_visibility(True)
+                device_name_input.run_method("focus")
+                return
+
+            try:
+                username, host, port, key_path, remote_dir = _parse_current_board_fields()
+                saved = device_store.upsert_device(
+                    SavedDevice(
+                        id="",
+                        name=dev_name,
+                        host=host,
+                        port=port,
+                        username=username,
+                        key_filename=key_path,
+                        remote_dir=remote_dir,
+                    )
+                )
+            except (ValueError, OSError) as exc:
+                save_device_error.set_text(str(exc))
+                save_device_error.set_visibility(True)
+                return
+
+            host_input.set_value(saved.host)
+            port_input.set_value(saved.port)
+            user_input.set_value(saved.username)
+            key_input.set_value(saved.key_filename)
+            remote_dir_input.set_value(saved.remote_dir)
+            sync_remote_dir_from_field()
+
+            _refresh_device_options(selected_id=saved.id)
+            save_device_dialog.close()
+            sync_ui_state()
+            conn_feedback.set_text(
+                f"Saved device '{saved.name}' ({saved.username}@{saved.host})."
+            )
+            conn_feedback.classes(replace="connection-feedback positive")
+
+        def handle_select_device(e: Any) -> None:
+            if device_state["suppress_select"]:
+                return
+            selected_id = e.value if hasattr(e, "value") else device_select.value
+            sync_ui_state()
+            if not selected_id or selected_id not in device_state["devices"]:
+                return
+
+            dev: SavedDevice = device_state["devices"][selected_id]
+            host_input.set_value(dev.host)
+            port_input.set_value(dev.port)
+            user_input.set_value(dev.username)
+            password_input.set_value("")
+            key_input.set_value(dev.key_filename)
+            remote_dir_input.set_value(dev.remote_dir)
+            sync_remote_dir_from_field()
+            conn_feedback.set_text(
+                f"Loaded saved device '{dev.name}' ({dev.username}@{dev.host})."
+            )
+            conn_feedback.classes(replace="connection-feedback")
+
+        def handle_delete_device() -> None:
+            selected_id = str(device_select.value or "").strip()
+            if not selected_id:
+                return
+            dev = device_state["devices"].get(selected_id)
+            removed = device_store.delete_device(selected_id)
+            _refresh_device_options(selected_id=None)
+            sync_ui_state()
+            if removed:
+                dev_label = dev.name if dev is not None else selected_id
+                conn_feedback.set_text(f"Deleted saved device '{dev_label}'.")
+                conn_feedback.classes(replace="connection-feedback")
+
+        _refresh_device_options(selected_id=None)
+        device_select.on_value_change(handle_select_device)
+        save_device_btn.on("click", handle_open_save_device_dialog)
+        delete_device_btn.on("click", handle_delete_device)
+        cancel_save_device_btn.on("click", save_device_dialog.close)
+        confirm_save_device_btn.on("click", handle_confirm_save_device)
+        device_name_input.on("keydown.enter", lambda _e: handle_confirm_save_device())
+        device_name_input.on(
+            "input",
+            lambda _e: save_device_error.set_visibility(False),
+        )
 
         def _emit_sync_status(msg: str) -> None:
             append_log_line(f"[sync] {msg}", force_bottom=True)
