@@ -347,8 +347,8 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
             with ui.element("div").classes("inspector-nav-tabs"):
                 tab_runner_btn = ui.button("Runner & Console", icon="terminal").props("color=primary")
-                tab_history_btn = ui.button("History & Compare", icon="leaderboard").props("outline")
                 tab_inspector_btn = ui.button("Failure Inspector", icon="biotech").props("outline")
+                tab_history_btn = ui.button("History & Compare", icon="leaderboard").props("outline")
 
             runner_view = ui.element("div").classes("w-full")
             history_view = ui.element("div").classes("w-full")
