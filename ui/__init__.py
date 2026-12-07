@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from ui.deps import CORE_IMPORTS, resolve_required_deps
 from ui.devices import DeviceStore, SavedDevice
+from ui.history import (
+    build_latency_breakdown_chart,
+    build_pareto_chart,
+    build_soak_timeseries_chart,
+    export_rows_csv,
+    export_rows_markdown,
+    extract_run_row,
+    load_local_reports,
+)
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     EVENT_PREFIX,
@@ -44,10 +53,17 @@ __all__ = [
     "SSHError",
     "SSHSession",
     "TerminalStreamBuffer",
+    "build_latency_breakdown_chart",
+    "build_pareto_chart",
     "build_remote_shell_command",
     "build_runtime_archive",
+    "build_soak_timeseries_chart",
     "compute_runtime_hash",
+    "export_rows_csv",
+    "export_rows_markdown",
+    "extract_run_row",
     "format_remote_dir_expr",
+    "load_local_reports",
     "parse_event_line",
     "parse_ssh_target",
     "resolve_repo_root",

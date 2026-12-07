@@ -16,12 +16,22 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import secrets
+import shutil
 import threading
 from typing import Any
 from urllib.parse import quote
 
 from ui.components import autoscroll_log_textarea, inject_theme, render_header
 from ui.devices import DeviceStore, SavedDevice
+from ui.history import (
+    build_latency_breakdown_chart,
+    build_pareto_chart,
+    build_soak_timeseries_chart,
+    export_rows_csv,
+    export_rows_markdown,
+    extract_run_row,
+    load_local_reports,
+)
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     SSHConnectionConfig,
@@ -337,25 +347,42 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
             with ui.element("div").classes("inspector-nav-tabs"):
                 tab_runner_btn = ui.button("Runner & Console", icon="terminal").props("color=primary")
+                tab_history_btn = ui.button("History & Compare", icon="leaderboard").props("outline")
                 tab_inspector_btn = ui.button("Failure Inspector", icon="biotech").props("outline")
 
             runner_view = ui.element("div").classes("w-full")
+            history_view = ui.element("div").classes("w-full")
+            history_view.set_visibility(False)
             inspector_view = ui.element("div").classes("w-full")
             inspector_view.set_visibility(False)
 
-            def _switch_main_tab(target: str) -> None:
-                is_insp = target == "inspector"
-                runner_view.set_visibility(not is_insp)
-                inspector_view.set_visibility(is_insp)
-                if is_insp:
-                    tab_runner_btn.props("outline")
-                    tab_inspector_btn.props(remove="outline", add="color=primary")
-                    refresh_inspector_runs()
-                else:
-                    tab_inspector_btn.props("outline")
-                    tab_runner_btn.props(remove="outline", add="color=primary")
+            def _switch_main_tab(target: str, *, inspect_run_id: str | None = None) -> None:
+                runner_view.set_visibility(target == "runner")
+                history_view.set_visibility(target == "history")
+                inspector_view.set_visibility(target == "inspector")
+
+                for key, btn in (
+                    ("runner", tab_runner_btn),
+                    ("history", tab_history_btn),
+                    ("inspector", tab_inspector_btn),
+                ):
+                    if key == target:
+                        btn.props(remove="outline", add="color=primary")
+                    else:
+                        btn.props("outline")
+
+                if target == "history":
+                    refresh_history_runs()
+                    ui.timer(
+                        0.06,
+                        lambda: history_echart.run_chart_method("resize"),
+                        once=True,
+                    )
+                elif target == "inspector":
+                    refresh_inspector_runs(preferred_run_id=inspect_run_id)
 
             tab_runner_btn.on("click", lambda: _switch_main_tab("runner"))
+            tab_history_btn.on("click", lambda: _switch_main_tab("history"))
             tab_inspector_btn.on("click", lambda: _switch_main_tab("inspector"))
 
             with runner_view:
@@ -679,7 +706,10 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                             with ui.element("div").classes("summary-metric"):
                                 ui.label("Accuracy").classes("summary-metric-label")
                                 sum_accuracy_val = ui.label("—").classes("summary-metric-value")
-                        sum_saved_path_lbl = ui.label("").classes("summary-saved-path")
+                        with ui.element("div").classes("card-header-row").style("margin-top: 12px; margin-bottom: 0;"):
+                            sum_saved_path_lbl = ui.label("").classes("summary-saved-path").style("margin-top: 0;")
+                            view_in_history_btn = ui.button("View in History", icon="leaderboard").props("outline")
+                            view_in_history_btn.on("click", lambda: _switch_main_tab("history"))
                     summary_card.set_visibility(False)
 
                 # ── Card 3: Live Command Bar & Streaming Terminal Log ─────
@@ -734,6 +764,442 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         .props('readonly outlined aria-label="Remote terminal log output"')
                         .classes("w-full terminal-log-textarea")
                     )
+
+            # ── History & Cross-Board Comparison View (accessible online & offline) ─
+            history_state: dict[str, Any] = {
+                "reports_by_id": {},
+                "all_rows": [],
+                "filtered_rows": [],
+                "chart_tab": "latency",
+                "pareto_x": "latency_p50_ms",
+                "suppress_filter": False,
+            }
+
+            history_columns: list[dict[str, Any]] = [
+                {"name": "run_name", "label": "Run", "field": "run_name", "align": "left", "sortable": True},
+                {"name": "board", "label": "Board", "field": "board", "align": "left", "sortable": True},
+                {"name": "model", "label": "Model", "field": "model", "align": "left", "sortable": True},
+                {"name": "backend", "label": "Backend", "field": "backend", "align": "left", "sortable": True},
+                {"name": "task", "label": "Task", "field": "task", "align": "left", "sortable": True},
+                {"name": "latency_p50_ms", "label": "p50 (ms)", "field": "latency_p50_ms", "align": "right", "sortable": True},
+                {"name": "latency_p95_ms", "label": "p95 (ms)", "field": "latency_p95_ms", "align": "right", "sortable": True},
+                {"name": "soak_fps", "label": "Soak FPS", "field": "soak_fps", "align": "right", "sortable": True},
+                {"name": "peak_temp_c", "label": "Peak Temp (°C)", "field": "peak_temp_c", "align": "right", "sortable": True},
+                {"name": "avg_power_w", "label": "Avg Power (W)", "field": "avg_power_w", "align": "right", "sortable": True},
+                {"name": "fps_per_watt", "label": "FPS/W", "field": "fps_per_watt", "align": "right", "sortable": True},
+                {"name": "accuracy", "label": "Accuracy", "field": "primary_accuracy_value", "align": "right", "sortable": True},
+                {"name": "failures", "label": "Failures", "field": "has_failures", "align": "center", "sortable": False},
+            ]
+
+            with history_view:
+                # Card A: Run Leaderboard & Filters
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
+                        ui.html(
+                            '<h2 id="history-leaderboard-title" class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">leaderboard</span>'
+                            "Run Leaderboard &amp; Filters"
+                            "</h2>"
+                        )
+                        with ui.element("div").classes("command-buttons-group"):
+                            hist_refresh_btn = ui.button("Refresh", icon="refresh").props("outline")
+                            hist_csv_btn = ui.button("Export CSV", icon="download").props("outline")
+                            hist_md_btn = ui.button("Export Markdown", icon="description").props("outline")
+                            hist_delete_btn = ui.button("Delete Selected", icon="delete_outline").props(
+                                "outline color=negative"
+                            )
+                            hist_delete_btn.set_enabled(False)
+
+                    with ui.dialog().props('aria-labelledby="delete-runs-dialog-title"') as hist_delete_dialog:
+                        with ui.element("div").classes("onedge-modal-card"):
+                            ui.html(
+                                '<h2 id="delete-runs-dialog-title" class="config-section-title" style="margin-bottom: 12px;">'
+                                '<span class="material-icons" aria-hidden="true">delete_forever</span>'
+                                "Delete Local Benchmark Runs"
+                                "</h2>"
+                            )
+                            hist_delete_prompt = ui.label("").classes("field-label")
+                            ui.label(
+                                "This permanently deletes the selected local results/<run_id>/ folder(s) from this workstation."
+                            ).classes("field-hint").style("margin-top: 6px;")
+                            with ui.element("div").classes("modal-actions-row"):
+                                hist_cancel_del_btn = ui.button("Cancel").props("outline autofocus")
+                                hist_confirm_del_btn = ui.button("Delete", icon="delete").props("color=negative")
+
+                    with ui.element("div").classes("history-filter-grid"):
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="hist-search-input" class="field-label">Search</label>')
+                            hist_search_input = (
+                                ui.input(placeholder="Run name, model, or board…")
+                                .props(
+                                    'outlined dense clearable input-id="hist-search-input" '
+                                    'autocomplete="off" spellcheck="false"'
+                                )
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="hist-board-select" class="field-label">Board</label>')
+                            hist_board_select = (
+                                ui.select(options=["All Boards"], value="All Boards", with_input=False)
+                                .props('outlined dense input-id="hist-board-select"')
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="hist-backend-select" class="field-label">Backend</label>')
+                            hist_backend_select = (
+                                ui.select(options=["All Backends"], value="All Backends", with_input=False)
+                                .props('outlined dense input-id="hist-backend-select"')
+                                .classes("w-full")
+                            )
+                        with ui.element("div").classes("field-stack"):
+                            ui.html('<label for="hist-task-select" class="field-label">Task</label>')
+                            hist_task_select = (
+                                ui.select(options=["All Tasks"], value="All Tasks", with_input=False)
+                                .props('outlined dense input-id="hist-task-select"')
+                                .classes("w-full")
+                            )
+
+                    hist_status_lbl = (
+                        ui.label("No local benchmark runs loaded.")
+                        .classes("connection-feedback")
+                        .props('role="status" aria-live="polite"')
+                        .style("margin-bottom: 12px; display: block;")
+                    )
+
+                    with (
+                        ui.element("div")
+                        .classes("history-table-wrap")
+                        .props('tabindex="0" role="region" aria-labelledby="history-leaderboard-title"')
+                    ):
+                        history_table = ui.table(
+                            columns=history_columns,
+                            rows=[],
+                            row_key="run_id",
+                            selection="multiple",
+                            pagination=10,
+                            on_select=lambda _e: _on_history_selection_change(),
+                        ).classes("w-full").props("flat")
+                        history_table.add_slot(
+                            "body-cell-accuracy",
+                            r"""
+                            <q-td :props="props">
+                                <span>{{ props.row.accuracy_summary || '—' }}</span>
+                            </q-td>
+                            """,
+                        )
+                        history_table.add_slot(
+                            "body-cell-failures",
+                            r"""
+                            <q-td :props="props">
+                                <q-btn v-if="props.row.has_failures"
+                                       flat dense no-caps icon="biotech" label="Inspect" color="primary"
+                                       @click.stop="$parent.$emit('inspect_run', props.row.run_id)" />
+                                <span v-else style="color: var(--text-muted);">—</span>
+                            </q-td>
+                            """,
+                        )
+
+                # Card B: Interactive Comparison Charts
+                with ui.element("section").classes("tactile-card"):
+                    with ui.element("div").classes("card-header-row"):
+                        ui.html(
+                            '<h2 class="config-section-title">'
+                            '<span class="material-icons" aria-hidden="true">stacked_line_chart</span>'
+                            "Cross-Board &amp; Model Comparison"
+                            "</h2>"
+                        )
+                        hist_compare_caption = ui.label(
+                            "Select runs in the table above to compare."
+                        ).classes("field-hint")
+
+                    with ui.element("div").classes("history-chart-toolbar"):
+                        with ui.element("div").classes("command-buttons-group"):
+                            chart_lat_btn = ui.button("Latency & Stages", icon="bar_chart").props("color=primary")
+                            chart_soak_btn = ui.button("Soak & Thermals", icon="thermostat").props("outline")
+                            chart_pareto_btn = ui.button(
+                                "Accuracy vs. Perf (Pareto)", icon="scatter_plot"
+                            ).props("outline")
+
+                        with ui.element("div").classes("field-stack").style("min-width: 210px;") as pareto_controls_wrap:
+                            ui.html('<label for="pareto-x-select" class="field-label">Pareto X-Axis</label>')
+                            pareto_x_select = (
+                                ui.select(
+                                    options={
+                                        "latency_p50_ms": "Latency p50 (ms)",
+                                        "soak_fps": "Soak FPS",
+                                        "latency_fps": "Latency FPS",
+                                        "fps_per_watt": "FPS / Watt",
+                                    },
+                                    value="latency_p50_ms",
+                                    with_input=False,
+                                )
+                                .props('outlined dense input-id="pareto-x-select"')
+                                .classes("w-full")
+                            )
+                        pareto_controls_wrap.set_visibility(False)
+
+                    with ui.element("div").classes("history-chart-box"):
+                        history_echart = ui.echart(
+                            build_latency_breakdown_chart([])
+                        ).classes("history-echart")
+
+            def _round_table_row(row: dict[str, Any]) -> dict[str, Any]:
+                out = dict(row)
+                for key, digits in (
+                    ("latency_p50_ms", 2),
+                    ("latency_p95_ms", 2),
+                    ("latency_p99_ms", 2),
+                    ("latency_fps", 2),
+                    ("soak_fps", 2),
+                    ("peak_temp_c", 1),
+                    ("avg_power_w", 2),
+                    ("fps_per_watt", 2),
+                    ("primary_accuracy_value", 4),
+                ):
+                    val = out.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        out[key] = round(float(val), digits)
+                return out
+
+            def _active_comparison_rows() -> list[dict[str, Any]]:
+                selected = list(history_table.selected or [])
+                if selected:
+                    sel_ids = {str(r.get("run_id") or "") for r in selected}
+                    return [r for r in history_state["filtered_rows"] if r["run_id"] in sel_ids]
+                return list(history_state["filtered_rows"][:4])
+
+            def _update_history_charts() -> None:
+                comp_rows = _active_comparison_rows()
+                selected_count = len(history_table.selected or [])
+                if selected_count > 0:
+                    hist_compare_caption.set_text(f"Comparing {len(comp_rows)} selected run(s).")
+                elif comp_rows:
+                    hist_compare_caption.set_text(
+                        f"Comparing {len(comp_rows)} most recent filtered run(s) — check rows above to customize."
+                    )
+                else:
+                    hist_compare_caption.set_text("No runs available to plot.")
+
+                reports_by_id: dict[str, dict[str, Any]] = history_state["reports_by_id"]
+                comp_reports = [
+                    reports_by_id[r["run_id"]]
+                    for r in comp_rows
+                    if r["run_id"] in reports_by_id
+                ]
+
+                active_tab = str(history_state["chart_tab"])
+                if active_tab == "soak":
+                    new_opts = build_soak_timeseries_chart(comp_reports)
+                elif active_tab == "pareto":
+                    # If user hasn't manually checked rows, plot all filtered runs on Pareto for full frontier view
+                    pareto_rows = comp_rows if selected_count > 0 else list(history_state["filtered_rows"])
+                    new_opts = build_pareto_chart(
+                        pareto_rows,
+                        x_metric=str(history_state["pareto_x"]),
+                        y_metric="primary_accuracy_value",
+                    )
+                else:
+                    new_opts = build_latency_breakdown_chart(comp_reports)
+
+                history_echart.options.clear()
+                history_echart.options.update(new_opts)
+                history_echart.update()
+
+            def _set_history_chart_tab(tab_key: str) -> None:
+                history_state["chart_tab"] = tab_key
+                for k, btn in (
+                    ("latency", chart_lat_btn),
+                    ("soak", chart_soak_btn),
+                    ("pareto", chart_pareto_btn),
+                ):
+                    if k == tab_key:
+                        btn.props(remove="outline", add="color=primary")
+                    else:
+                        btn.props("outline")
+                pareto_controls_wrap.set_visibility(tab_key == "pareto")
+                _update_history_charts()
+
+            def _apply_history_filters() -> None:
+                if history_state["suppress_filter"]:
+                    return
+                query = str(hist_search_input.value or "").strip().lower()
+                board_f = str(hist_board_select.value or "All Boards")
+                backend_f = str(hist_backend_select.value or "All Backends")
+                task_f = str(hist_task_select.value or "All Tasks")
+
+                all_rows: list[dict[str, Any]] = history_state["all_rows"]
+                filtered: list[dict[str, Any]] = []
+                for row in all_rows:
+                    if board_f != "All Boards" and row["board"] != board_f:
+                        continue
+                    if backend_f != "All Backends" and row["backend"] != backend_f:
+                        continue
+                    if task_f != "All Tasks" and row["task"] != task_f:
+                        continue
+                    if query:
+                        haystack = " ".join(
+                            (
+                                str(row.get("run_name") or ""),
+                                str(row.get("run_id") or ""),
+                                str(row.get("model") or ""),
+                                str(row.get("board") or ""),
+                                str(row.get("backend") or ""),
+                                str(row.get("task") or ""),
+                            )
+                        ).lower()
+                        if query not in haystack:
+                            continue
+                    filtered.append(row)
+
+                history_state["filtered_rows"] = filtered
+                display_rows = [_round_table_row(r) for r in filtered]
+
+                prev_sel_ids = {str(r.get("run_id") or "") for r in (history_table.selected or [])}
+                history_table.rows = display_rows
+                history_table.selected = [r for r in display_rows if r["run_id"] in prev_sel_ids]
+                history_table.update()
+
+                hist_delete_btn.set_enabled(bool(history_table.selected))
+                hist_csv_btn.set_enabled(bool(filtered))
+                hist_md_btn.set_enabled(bool(filtered))
+
+                if not all_rows:
+                    hist_status_lbl.set_text(
+                        "No local benchmark reports found in results/*/report.json yet."
+                    )
+                else:
+                    hist_status_lbl.set_text(
+                        f"Showing {len(filtered)} of {len(all_rows)} local benchmark run(s)."
+                    )
+                hist_status_lbl.classes(replace="connection-feedback")
+                _update_history_charts()
+
+            def refresh_history_runs() -> None:
+                results_root = resolve_repo_root() / "results"
+                reports = load_local_reports(results_root)
+                reports_by_id = {str(r["run_id"]): r for r in reports}
+                rows = [extract_run_row(r, str(r["run_id"])) for r in reports]
+
+                history_state["reports_by_id"] = reports_by_id
+                history_state["all_rows"] = rows
+
+                boards = ["All Boards"] + sorted({r["board"] for r in rows if r.get("board")})
+                backends = ["All Backends"] + sorted({r["backend"] for r in rows if r.get("backend")})
+                tasks = ["All Tasks"] + sorted({r["task"] for r in rows if r.get("task")})
+
+                history_state["suppress_filter"] = True
+                try:
+                    hist_board_select.options = boards
+                    if hist_board_select.value not in boards:
+                        hist_board_select.value = "All Boards"
+                    hist_board_select.update()
+
+                    hist_backend_select.options = backends
+                    if hist_backend_select.value not in backends:
+                        hist_backend_select.value = "All Backends"
+                    hist_backend_select.update()
+
+                    hist_task_select.options = tasks
+                    if hist_task_select.value not in tasks:
+                        hist_task_select.value = "All Tasks"
+                    hist_task_select.update()
+                finally:
+                    history_state["suppress_filter"] = False
+
+                _apply_history_filters()
+
+            def _on_history_selection_change() -> None:
+                hist_delete_btn.set_enabled(bool(history_table.selected))
+                _update_history_charts()
+
+            def _rows_for_export() -> list[dict[str, Any]]:
+                selected = list(history_table.selected or [])
+                if selected:
+                    sel_ids = {str(r.get("run_id") or "") for r in selected}
+                    return [r for r in history_state["filtered_rows"] if r["run_id"] in sel_ids]
+                return list(history_state["filtered_rows"])
+
+            def _handle_export_csv() -> None:
+                rows_out = _rows_for_export()
+                if not rows_out:
+                    return
+                csv_content = export_rows_csv(rows_out)
+                ui.download.content(csv_content, filename="onedge_comparison.csv", media_type="text/csv")
+                hist_status_lbl.set_text(f"Exported {len(rows_out)} run(s) to onedge_comparison.csv.")
+                hist_status_lbl.classes(replace="connection-feedback positive")
+
+            def _handle_export_markdown() -> None:
+                rows_out = _rows_for_export()
+                if not rows_out:
+                    return
+                md_content = export_rows_markdown(rows_out)
+                try:
+                    ui.clipboard.write(md_content)
+                except Exception:
+                    pass
+                ui.download.content(md_content, filename="onedge_comparison.md", media_type="text/markdown")
+                hist_status_lbl.set_text(
+                    f"Exported {len(rows_out)} run(s) to onedge_comparison.md (and copied to clipboard)."
+                )
+                hist_status_lbl.classes(replace="connection-feedback positive")
+
+            def _open_delete_runs_dialog() -> None:
+                selected = list(history_table.selected or [])
+                if not selected:
+                    return
+                hist_delete_prompt.set_text(
+                    f"Delete {len(selected)} selected benchmark run(s) from local results/?"
+                )
+                hist_delete_dialog.open()
+
+            def _confirm_delete_selected_runs() -> None:
+                selected = list(history_table.selected or [])
+                results_root = resolve_repo_root() / "results"
+                deleted = 0
+                for item in selected:
+                    rid = str(item.get("run_id") or "").strip()
+                    if not rid:
+                        continue
+                    try:
+                        run_dir = _safe_run_dir(results_root, rid)
+                        if run_dir.is_dir():
+                            shutil.rmtree(run_dir)
+                            deleted += 1
+                    except (ValueError, OSError):
+                        continue
+                history_table.selected = []
+                hist_delete_dialog.close()
+                refresh_history_runs()
+                hist_status_lbl.set_text(f"Deleted {deleted} local run folder(s).")
+                hist_status_lbl.classes(replace="connection-feedback")
+
+            hist_refresh_btn.on("click", refresh_history_runs)
+            hist_csv_btn.on("click", _handle_export_csv)
+            hist_md_btn.on("click", _handle_export_markdown)
+            hist_delete_btn.on("click", _open_delete_runs_dialog)
+            hist_cancel_del_btn.on("click", hist_delete_dialog.close)
+            hist_confirm_del_btn.on("click", _confirm_delete_selected_runs)
+
+            hist_search_input.on_value_change(lambda _e: _apply_history_filters())
+            hist_board_select.on_value_change(lambda _e: _apply_history_filters())
+            hist_backend_select.on_value_change(lambda _e: _apply_history_filters())
+            hist_task_select.on_value_change(lambda _e: _apply_history_filters())
+            history_table.on(
+                "inspect_run",
+                lambda e: _switch_main_tab("inspector", inspect_run_id=str(e.args or "")),
+            )
+
+            chart_lat_btn.on("click", lambda: _set_history_chart_tab("latency"))
+            chart_soak_btn.on("click", lambda: _set_history_chart_tab("soak"))
+            chart_pareto_btn.on("click", lambda: _set_history_chart_tab("pareto"))
+
+            def _on_pareto_x_change(e: Any) -> None:
+                val = getattr(e, "value", None) or pareto_x_select.value or "latency_p50_ms"
+                history_state["pareto_x"] = str(val)
+                _update_history_charts()
+
+            pareto_x_select.on_value_change(_on_pareto_x_change)
+            refresh_history_runs()
 
             # ── Failure Inspector View (accessible online & offline) ─
             inspector_state: dict[str, Any] = {
@@ -1824,6 +2290,7 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         )
                         if pulled_failures is not None:
                             refresh_inspector_runs(preferred_run_id=run_id)
+                        refresh_history_runs()
 
                     summary = comp.get("summary") or {}
                     p50 = summary.get("latency_p50_ms")
