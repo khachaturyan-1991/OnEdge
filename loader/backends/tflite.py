@@ -180,7 +180,16 @@ class LoadTflite(LoadCore):
                 raise NotImplementedError(
                     "LoadTflite currently supports single-input models only"
                 )
-        except Exception:
+        except Exception as exc:
+            if self._delegates or self._delegate_paths:
+                logger.error(
+                    "TFLite interpreter/delegate initialization failed "
+                    "(model=%s, delegates=%s, num_threads=%s): %s",
+                    path,
+                    self._delegate_paths,
+                    self._num_threads,
+                    exc,
+                )
             self._release_resources()
             raise
 

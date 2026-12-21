@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from enum import Enum, auto
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -29,6 +30,7 @@ from loader import LoadCore, load_model
 from processing import get_processing
 from telemetry import NoopTelemetryCollector, TelemetryCollector, TelemetrySample, create_telemetry_collector
 
+logger = logging.getLogger(__name__)
 EVENT_PREFIX = "@@ONEDGE_EVENT@@"
 
 
@@ -115,6 +117,19 @@ class BenchmarkCore(ABC):
             "model_path": model_cfg.path,
             **model_cfg.backend_options,
         }
+        delegate_cfg = self.config.delegate
+        if delegate_cfg is not None:
+            if delegate_cfg.path is not None:
+                del_path = (
+                    list(delegate_cfg.path)
+                    if isinstance(delegate_cfg.path, (list, tuple))
+                    else delegate_cfg.path
+                )
+                cfg.setdefault("delegate_path", del_path)
+            if delegate_cfg.options:
+                cfg.setdefault("delegate_options", dict(delegate_cfg.options))
+            if delegate_cfg.num_threads is not None:
+                cfg.setdefault("num_threads", delegate_cfg.num_threads)
         if model_cfg.backend is not None:
             cfg["backend"] = model_cfg.backend
         if model_cfg.input_layout is not None:
@@ -136,6 +151,13 @@ class BenchmarkCore(ABC):
 
         loader_cfg = self._build_loader_config_dict()
         processing_cls = get_processing(self.config.processing.name)
+        logger.info(
+            "Preparing model loader (model_path=%s, backend=%s, delegate_path=%s, num_threads=%s)",
+            loader_cfg.get("model_path"),
+            loader_cfg.get("backend") or "auto",
+            loader_cfg.get("delegate_path"),
+            loader_cfg.get("num_threads"),
+        )
 
         tmp_path: Path | None = None
         try:

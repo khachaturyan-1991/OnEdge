@@ -21,6 +21,15 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class DelegateConfig:
+    """Optional hardware delegate and interpreter threading configuration."""
+
+    path: str | list[str] | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+    num_threads: int | None = None
+
+
+@dataclass(frozen=True)
 class ProcessingConfig:
     """Preprocessing/postprocessing pipeline configuration."""
 
@@ -77,6 +86,7 @@ class BenchmarkConfig:
     )
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
+    delegate: DelegateConfig | None = None
 
 
 def _parse_yaml_scalar(token: str) -> Any:
@@ -264,6 +274,57 @@ def _resolve_model_path(raw_path: str, base_dir: Path) -> str:
     return str(candidate.resolve())
 
 
+def _parse_delegate_config(raw_delegate: Any) -> DelegateConfig | None:
+    if raw_delegate is None:
+        return None
+    if not isinstance(raw_delegate, dict):
+        raise ValueError("delegate must be a mapping when provided")
+
+    raw_path = raw_delegate.get("path")
+    parsed_path: str | list[str] | None = None
+    if raw_path is not None:
+        if isinstance(raw_path, str):
+            if not raw_path.strip():
+                raise ValueError("delegate.path must be a non-empty string")
+            parsed_path = raw_path.strip()
+        elif isinstance(raw_path, (list, tuple)) and len(raw_path) > 0:
+            items: list[str] = []
+            for item in raw_path:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"Invalid delegate.path entry {item!r}: expected non-empty string"
+                    )
+                items.append(item.strip())
+            parsed_path = items
+        else:
+            raise ValueError(
+                f"Invalid delegate.path {raw_path!r}: expected str or non-empty list[str]"
+            )
+
+    raw_options = raw_delegate.get("options")
+    if raw_options is None:
+        parsed_options: dict[str, Any] = {}
+    elif isinstance(raw_options, dict):
+        parsed_options = dict(raw_options)
+    else:
+        raise ValueError("delegate.options must be a mapping")
+
+    raw_threads = raw_delegate.get("num_threads")
+    parsed_threads: int | None = None
+    if raw_threads is not None:
+        parsed_threads = _require_int(raw_threads, "delegate.num_threads")
+        if parsed_threads <= 0:
+            raise ValueError(
+                f"delegate.num_threads must be > 0, got {parsed_threads}"
+            )
+
+    return DelegateConfig(
+        path=parsed_path,
+        options=parsed_options,
+        num_threads=parsed_threads,
+    )
+
+
 def load_benchmark_config(
     source: str | Path | dict[str, Any] | BenchmarkConfig,
     overrides: dict[str, Any] | None = None,
@@ -335,6 +396,8 @@ def load_benchmark_config(
         output_order=output_order,
         backend_options=dict(backend_options),
     )
+
+    delegate_cfg = _parse_delegate_config(raw.get("delegate"))
 
     raw_proc = dict(raw.get("processing") or {})
     proc_name = raw_proc.get("name", "none")
@@ -454,4 +517,5 @@ def load_benchmark_config(
         benchmark=bench_settings,
         telemetry=tel_cfg,
         output=out_cfg,
+        delegate=delegate_cfg,
     )

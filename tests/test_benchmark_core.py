@@ -22,10 +22,12 @@ from benchmark.config import (  # noqa: E402
     BenchmarkConfig,
     BenchmarkSettings,
     DatasetConfig,
+    DelegateConfig,
     ModelConfig,
     OutputConfig,
     ProcessingConfig,
     TelemetryConfig,
+    load_benchmark_config,
 )
 from benchmark.core import BenchmarkCore, BenchmarkState, SyntheticBenchmark  # noqa: E402
 from benchmark.report import (  # noqa: E402
@@ -426,6 +428,124 @@ class TestBenchmarkCore(unittest.TestCase):
                 [(c["desc"], c["disable"]) for c in recorded_calls],
                 [("Warmup", True), ("Latency", True), ("Soak", True)],
             )
+
+    def test_nested_delegate_yaml_wires_to_load_tflite_and_surfaces_errors(self) -> None:
+        from unittest.mock import MagicMock
+
+        tflite_file = self.tmp_path / "yolov7_tiny_bsp.tflite"
+        tflite_file.write_bytes(b"fake-tflite")
+        delegate_so = self.tmp_path / "libneutron_delegate.so"
+        delegate_so.write_bytes(b"fake-so")
+
+        yaml_path = self.tmp_path / "neutron_bench.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "run_name: neutron_test",
+                    "model:",
+                    f"  path: {tflite_file}",
+                    "delegate:",
+                    f"  path: {delegate_so}",
+                    "  num_threads: 4",
+                    "  options:",
+                    "    cache: /tmp/ncache",
+                    "benchmark:",
+                    "  modes: [latency]",
+                    "  warmup_runs: 1",
+                    "  latency_runs: 2",
+                    "telemetry:",
+                    "  enabled: false",
+                    "output:",
+                    f"  dir: {self.tmp_path / 'out'}",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        cfg = load_benchmark_config(yaml_path)
+        bench = SyntheticBenchmark(cfg)
+        loader_dict = bench._build_loader_config_dict()
+        self.assertEqual(loader_dict["model_path"], str(tflite_file))
+        self.assertEqual(loader_dict["delegate_path"], str(delegate_so))
+        self.assertEqual(loader_dict["num_threads"], 4)
+        self.assertEqual(loader_dict["delegate_options"], {"cache": "/tmp/ncache"})
+
+        # Explicit backend_options still take precedence if provided
+        cfg_override = BenchmarkConfig(
+            run_name="override",
+            model=ModelConfig(
+                path=str(tflite_file),
+                backend_options={"delegate_path": "/custom/override.so", "num_threads": 2},
+            ),
+            delegate=DelegateConfig(path=str(delegate_so), num_threads=4),
+        )
+        override_dict = SyntheticBenchmark(cfg_override)._build_loader_config_dict()
+        self.assertEqual(override_dict["delegate_path"], "/custom/override.so")
+        self.assertEqual(override_dict["num_threads"], 2)
+
+        # End-to-end LoadTflite wiring with mocked tflite_runtime
+        created_interps: list[Any] = []
+        allocate_error: list[Exception | None] = [None]
+
+        class _FakeInterp:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+                created_interps.append(self)
+
+            def allocate_tensors(self) -> None:
+                if allocate_error[0] is not None:
+                    raise allocate_error[0]
+
+            def get_input_details(self) -> list[dict[str, Any]]:
+                return [{"name": "images", "index": 0, "shape": [1, 8, 8, 3], "dtype": np.uint8}]
+
+            def get_output_details(self) -> list[dict[str, Any]]:
+                return [{"name": "out", "index": 1, "shape": [1, 4], "dtype": np.float32}]
+
+            def set_tensor(self, index: int, value: Any) -> None:
+                pass
+
+            def invoke(self) -> None:
+                pass
+
+            def get_tensor(self, index: int) -> np.ndarray:
+                return np.zeros((1, 4), dtype=np.float32)
+
+        pkg = types.ModuleType("tflite_runtime")
+        interp_mod = types.ModuleType("tflite_runtime.interpreter")
+        interp_mod.Interpreter = _FakeInterp  # type: ignore[attr-defined]
+        interp_mod.load_delegate = MagicMock(return_value="neutron_delegate_obj")  # type: ignore[attr-defined]
+        pkg.interpreter = interp_mod  # type: ignore[attr-defined]
+        fake_mods = {"tflite_runtime": pkg, "tflite_runtime.interpreter": interp_mod}
+
+        with patch.dict(sys.modules, fake_mods):
+            with self.assertLogs(level="INFO") as cm:
+                report = SyntheticBenchmark(cfg).run()
+
+        self.assertIsNotNone(report.latency)
+        interp_mod.load_delegate.assert_called_once_with(
+            str(delegate_so), options={"cache": "/tmp/ncache"}
+        )
+        self.assertEqual(created_interps[0].kwargs["experimental_delegates"], ["neutron_delegate_obj"])
+        self.assertEqual(created_interps[0].kwargs["num_threads"], 4)
+        log_output = "\n".join(cm.output)
+        self.assertIn(f"delegate_path={delegate_so}", log_output)
+        self.assertIn("num_threads=4", log_output)
+        self.assertIn(f"Delegate found: {delegate_so}", log_output)
+        self.assertIn("Model successfully loaded", log_output)
+
+        # NeutronGraph preparation failure surfaces cleanly in logs and --stream-json error event
+        allocate_error[0] = RuntimeError("NeutronGraph preparation failed")
+        events: list[dict[str, Any]] = []
+        with patch.dict(sys.modules, fake_mods):
+            with self.assertLogs(level="ERROR") as err_cm:
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    SyntheticBenchmark(cfg, on_event=events.append).run()
+        self.assertIn("NeutronGraph preparation failed", str(err_ctx.exception))
+        self.assertIn("NeutronGraph preparation failed", "\n".join(err_cm.output))
+        err_events = [e for e in events if e.get("type") == "error"]
+        self.assertEqual(len(err_events), 1)
+        self.assertIn("NeutronGraph preparation failed", err_events[0]["message"])
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ except ModuleNotFoundError:
 from benchmark.config import (  # noqa: E402
     BenchmarkConfig,
     DatasetConfig,
+    DelegateConfig,
     ModelConfig,
     load_benchmark_config,
 )
@@ -152,6 +153,50 @@ class TestBenchmarkConfig(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(ValueError):
                     load_benchmark_config(payload)
+
+    def test_nested_delegate_yaml_and_validation(self) -> None:
+        yaml_path = self.tmp_path / "delegate_bench.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "model:",
+                    "  path: /root/ws/Benchmark/weights/yolov7_tiny_bsp.tflite",
+                    "delegate:",
+                    "  path: /usr/lib/libneutron_delegate.so",
+                    "  num_threads: 4",
+                    "  options:",
+                    "    cache_dir: /tmp/neutron_cache",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_benchmark_config(yaml_path)
+        self.assertIsInstance(cfg.delegate, DelegateConfig)
+        assert cfg.delegate is not None
+        self.assertEqual(cfg.delegate.path, "/usr/lib/libneutron_delegate.so")
+        self.assertEqual(cfg.delegate.num_threads, 4)
+        self.assertEqual(cfg.delegate.options, {"cache_dir": "/tmp/neutron_cache"})
+
+        # Omitted delegate keeps backward-compatible None
+        cfg_plain = load_benchmark_config({"model": {"path": "m.tflite"}})
+        self.assertIsNone(cfg_plain.delegate)
+
+        # Invalid delegate payloads
+        for bad_delegate in (
+            "not-a-dict",
+            {"path": ""},
+            {"path": []},
+            {"path": [123]},
+            {"num_threads": 0},
+            {"num_threads": -2},
+            {"num_threads": True},
+            {"options": ["bad"]},
+        ):
+            with self.subTest(bad_delegate=bad_delegate):
+                with self.assertRaises(ValueError):
+                    load_benchmark_config(
+                        {"model": {"path": "m.tflite"}, "delegate": bad_delegate}
+                    )
 
 
 if __name__ == "__main__":
