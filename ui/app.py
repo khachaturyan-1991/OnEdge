@@ -32,6 +32,7 @@ from ui.history import (
     extract_run_row,
     load_local_reports,
 )
+from ui.runtime_status import STAGE_ORDER, RuntimeStatusState
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     SSHConnectionConfig,
@@ -293,6 +294,7 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
 
         log_buffer = TerminalStreamBuffer()
         buffer_lock = threading.Lock()
+        runtime_state = RuntimeStatusState()
         stream_state: dict[str, Any] = {
             "dirty": False,
             "force_bottom": False,
@@ -313,8 +315,6 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             "bench_dirty": False,
             "complete_event": None,
             "bench_error": None,
-            "history": [],
-            "history_idx": -1,
         }
 
         default_host = os.environ.get("ONEDGE_SSH_HOST", "")
@@ -712,13 +712,13 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                             view_in_history_btn.on("click", lambda: _switch_main_tab("history"))
                     summary_card.set_visibility(False)
 
-                # ── Card 3: Live Command Bar & Streaming Terminal Log ─────
+                # ── Card 3: Read-Only Runtime Status & Debug Log ────────
                 with ui.element("section").classes("tactile-card"):
                     with ui.element("div").classes("card-header-row"):
                         ui.html(
                             '<h2 class="config-section-title">'
                             '<span class="material-icons" aria-hidden="true">terminal</span>'
-                            "Remote Execution &amp; Terminal Log"
+                            "Runtime Status &amp; Log"
                             "</h2>"
                         )
                         with ui.element("div").classes("console-meta-pills"):
@@ -732,36 +732,42 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                                 .classes("save-indicator")
                                 .props('role="status" aria-live="polite"')
                             )
+                            exit_code_pill = (
+                                ui.label("exit: —")
+                                .classes("save-indicator")
+                                .props('role="status" aria-live="polite" translate="no"')
+                            )
+                            clear_btn = ui.button("Clear Log", icon="delete_sweep").props("outline")
 
-                    with ui.element("div").classes("field-stack"):
-                        ui.html(
-                            '<label for="remote-command-input" class="field-label">'
-                            "Command (runs inside Remote OnEdge Directory)"
-                            "</label>"
+                    with ui.element("div").classes("runtime-milestone-strip"):
+                        with ui.element("div").classes("runtime-milestone-row"):
+                            model_status_pill = (
+                                ui.label("Model: —")
+                                .classes("save-indicator")
+                                .props('role="status" aria-live="polite"')
+                            )
+                            with ui.element("div").classes("runtime-stage-pills"):
+                                stage_milestone_pills: dict[str, Any] = {}
+                                for st_key in STAGE_ORDER:
+                                    stage_milestone_pills[st_key] = ui.label(
+                                        st_key.capitalize()
+                                    ).classes("save-indicator")
+                        fallback_warning_lbl = (
+                            ui.label("")
+                            .classes("runtime-fallback-banner")
+                            .props('role="status" aria-live="polite"')
                         )
-                        with ui.element("div").classes("command-bar-row"):
-                            with ui.element("div").classes("command-input-wrap"):
-                                cmd_input = (
-                                    ui.input(placeholder="onedge --config configs/yolov8_coco.yaml…")
-                                    .props(
-                                        'outlined dense input-id="remote-command-input" name="remote_command" '
-                                        'autocomplete="off" autocorrect="off" autocapitalize="none" '
-                                        'spellcheck="false" enterkeyhint="send"'
-                                    )
-                                    .classes("w-full")
-                                )
-                                with cmd_input.add_slot("prepend"):
-                                    ui.label("$").classes("command-prompt-prefix")
-                            with ui.element("div").classes("command-buttons-group"):
-                                run_btn = ui.button("Run", icon="play_arrow").props("color=primary")
-                                cancel_btn = ui.button("Cancel", icon="stop").props(
-                                    "outline color=negative"
-                                )
-                                clear_btn = ui.button("Clear Log", icon="delete_sweep").props("outline")
+                        fallback_warning_lbl.set_visibility(False)
+                        runtime_result_lbl = (
+                            ui.label("")
+                            .classes("connection-feedback")
+                            .props('role="status" aria-live="polite"')
+                        )
+                        runtime_result_lbl.set_visibility(False)
 
                     terminal_output = (
                         ui.textarea(value="")
-                        .props('readonly outlined aria-label="Remote terminal log output"')
+                        .props('readonly outlined aria-label="Runtime debug log output"')
                         .classes("w-full terminal-log-textarea")
                     )
 
@@ -1698,6 +1704,62 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 stream_state["force_bottom"] = False
             autoscroll_log_textarea(ui, terminal_output, text, force_bottom=force_bottom)
 
+        def flush_runtime_status() -> None:
+            with buffer_lock:
+                if not runtime_state.dirty:
+                    return
+                status_text = runtime_state.status_text
+                status_cls = runtime_state.status_cls
+                exit_text = runtime_state.exit_text
+                exit_cls = runtime_state.exit_cls
+                model_text = runtime_state.model_text
+                model_cls = runtime_state.model_cls
+                stages_snapshot = dict(runtime_state.stages)
+                fallback_warn = runtime_state.fallback_warning
+                result_text = runtime_state.result_text
+                result_cls = runtime_state.result_cls
+                runtime_state.dirty = False
+
+            exec_status_pill.set_text(status_text)
+            exec_status_pill.classes(replace=status_cls)
+            exit_code_pill.set_text(exit_text)
+            exit_code_pill.classes(replace=exit_cls)
+            model_status_pill.set_text(model_text)
+            model_status_pill.classes(replace=model_cls)
+
+            stage_cls_map = {
+                "pending": "save-indicator",
+                "active": "save-indicator saving",
+                "done": "save-indicator saved",
+                "error": "save-indicator missing",
+                "skipped": "save-indicator skipped",
+            }
+            stage_prefix_map = {
+                "pending": "",
+                "active": "● ",
+                "done": "✓ ",
+                "error": "▲ ",
+                "skipped": "",
+            }
+            for st_key, pill in stage_milestone_pills.items():
+                st_state = stages_snapshot.get(st_key, "pending")
+                prefix = stage_prefix_map.get(st_state, "")
+                pill.set_text(f"{prefix}{st_key.capitalize()}")
+                pill.classes(replace=stage_cls_map.get(st_state, "save-indicator"))
+
+            if fallback_warn:
+                fallback_warning_lbl.set_text(f"▲ Delegate / CPU fallback: {fallback_warn}")
+                fallback_warning_lbl.set_visibility(True)
+            else:
+                fallback_warning_lbl.set_visibility(False)
+
+            if result_text:
+                runtime_result_lbl.set_text(result_text)
+                runtime_result_lbl.classes(replace=result_cls)
+                runtime_result_lbl.set_visibility(True)
+            else:
+                runtime_result_lbl.set_visibility(False)
+
         def flush_benchmark_ui() -> None:
             with buffer_lock:
                 if not stream_state["bench_dirty"]:
@@ -1795,10 +1857,6 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             stop_bench_btn.set_enabled(benchmarking or running)
             preset_select.set_enabled(not busy)
             upload_yaml_btn.set_enabled(not busy)
-
-            run_btn.set_enabled(connected and not busy)
-            cancel_btn.set_visibility(running)
-            cancel_btn.set_enabled(running)
 
         def sync_remote_dir_from_field() -> bool:
             raw_dir = str(remote_dir_input.value or "").strip() or DEFAULT_REMOTE_REPO_PATH
@@ -2020,7 +2078,6 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                     force_bottom=True,
                 )
                 flush_terminal_log()
-                cmd_input.run_method("focus")
             except (SSHError, ValueError, OSError) as exc:
                 stream_state["sync_text"] = "Sync failed" if session.is_connected else "Not synced"
                 stream_state["sync_cls"] = "save-indicator missing" if session.is_connected else "save-indicator"
@@ -2065,8 +2122,12 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             if not session.is_connected or stream_state["bootstrapping"] or session.is_running:
                 return
             stream_state["bootstrapping"] = True
-            exec_status_pill.set_text("● Setting up env…")
-            exec_status_pill.classes(replace="save-indicator saving")
+            with buffer_lock:
+                runtime_state.reset_idle()
+                runtime_state.status_text = "● Setting up env…"
+                runtime_state.status_cls = "save-indicator saving"
+                runtime_state.dirty = True
+            flush_runtime_status()
             append_log_line(f"\n[env] Bootstrapping .venv in {session.repo_path}...", force_bottom=True)
             flush_terminal_log()
             sync_ui_state()
@@ -2078,25 +2139,38 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 if code == 0:
                     stream_state["env_text"] = "env: .venv"
                     stream_state["env_cls"] = "save-indicator saved"
-                    exec_status_pill.set_text("● Env ready")
-                    exec_status_pill.classes(replace="save-indicator saved")
+                    with buffer_lock:
+                        runtime_state.status_text = "● Env ready"
+                        runtime_state.status_cls = "save-indicator saved"
+                        runtime_state.exit_code = 0
+                        runtime_state.exit_text = "exit: 0"
+                        runtime_state.exit_cls = "save-indicator saved"
+                        runtime_state.dirty = True
                     append_log_line("[env] Remote .venv setup complete.", force_bottom=True)
                 else:
                     stream_state["env_text"] = "env: python3"
                     stream_state["env_cls"] = "save-indicator warning"
-                    exec_status_pill.set_text(f"▲ Env exit {code}")
-                    exec_status_pill.classes(replace="save-indicator missing")
+                    with buffer_lock:
+                        runtime_state.status_text = f"▲ Env exit {code}"
+                        runtime_state.status_cls = "save-indicator missing"
+                        runtime_state.exit_code = code
+                        runtime_state.exit_text = f"exit: {code}"
+                        runtime_state.exit_cls = "save-indicator missing"
+                        runtime_state.dirty = True
                     append_log_line(
                         f"[env] Setup exited with status {code}. "
                         "On air-gapped boards, ensure system Python has required packages.",
                         force_bottom=True,
                     )
             except (SSHError, ValueError, OSError) as exc:
-                exec_status_pill.set_text("▲ Env error")
-                exec_status_pill.classes(replace="save-indicator missing")
+                with buffer_lock:
+                    runtime_state.status_text = "▲ Env error"
+                    runtime_state.status_cls = "save-indicator missing"
+                    runtime_state.dirty = True
                 append_log_line(f"[env] Error: {exc}", force_bottom=True)
             finally:
                 stream_state["bootstrapping"] = False
+                flush_runtime_status()
                 flush_terminal_log()
                 sync_ui_state()
 
@@ -2130,6 +2204,7 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             stream_state["complete_event"] = None
             stream_state["bench_error"] = None
             with buffer_lock:
+                runtime_state.reset_for_run()
                 stream_state["bench_stage"] = "● Starting…"
                 stream_state["bench_stage_cls"] = "save-indicator saving"
                 stream_state["bench_pct"] = 0.0
@@ -2140,6 +2215,7 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             summary_card.set_visibility(False)
             bench_feedback.set_text("Uploading config and starting remote benchmark…")
             bench_feedback.classes(replace="connection-feedback")
+            flush_runtime_status()
             flush_benchmark_ui()
             sync_ui_state()
 
@@ -2155,11 +2231,14 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             def _process_bench_line(line: str) -> None:
                 evt = parse_event_line(line)
                 if evt is None:
+                    with buffer_lock:
+                        runtime_state.inspect_log_line(line)
                     append_log_line(line, force_bottom=True)
                     return
 
                 etype = evt.get("type")
                 with buffer_lock:
+                    runtime_state.apply_event(evt)
                     if etype == "start":
                         stream_state["bench_stage"] = "● Running"
                         stream_state["bench_stage_cls"] = "save-indicator saving"
@@ -2228,9 +2307,11 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         "Check the console log for details."
                     )
                     with buffer_lock:
+                        runtime_state.finish_process(1, error_message=err_msg)
                         stream_state["bench_stage"] = "▲ Error"
                         stream_state["bench_stage_cls"] = "save-indicator missing"
                         stream_state["bench_dirty"] = True
+                    flush_runtime_status()
                     flush_benchmark_ui()
                     bench_feedback.set_text(err_msg)
                     bench_feedback.classes(replace="connection-feedback error")
@@ -2257,14 +2338,19 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 comp = stream_state["complete_event"]
                 if result.cancelled:
                     with buffer_lock:
+                        runtime_state.finish_process(result.exit_code, cancelled=True)
                         stream_state["bench_stage"] = "▲ Cancelled"
                         stream_state["bench_stage_cls"] = "save-indicator warning"
                         stream_state["bench_dirty"] = True
+                    flush_runtime_status()
                     flush_benchmark_ui()
                     bench_feedback.set_text("Benchmark cancelled by user.")
                     bench_feedback.classes(replace="connection-feedback")
                     append_log_line("[bench] Cancelled by user.", force_bottom=True)
                 elif comp is not None:
+                    with buffer_lock:
+                        runtime_state.finish_process(result.exit_code)
+                    flush_runtime_status()
                     run_id = str(comp.get("run_id") or "")
                     remote_report = str(comp.get("report_path") or "")
                     local_dir = resolve_repo_root() / "results" / run_id
@@ -2329,23 +2415,28 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 else:
                     err_msg = stream_state["bench_error"] or f"Benchmark exited with status {result.exit_code}."
                     with buffer_lock:
+                        runtime_state.finish_process(result.exit_code, error_message=err_msg)
                         stream_state["bench_stage"] = "▲ Error"
                         stream_state["bench_stage_cls"] = "save-indicator missing"
                         stream_state["bench_dirty"] = True
+                    flush_runtime_status()
                     flush_benchmark_ui()
                     bench_feedback.set_text(err_msg)
                     bench_feedback.classes(replace="connection-feedback error")
             except (SSHError, ValueError, OSError) as exc:
                 with buffer_lock:
+                    runtime_state.finish_process(None, error_message=str(exc))
                     stream_state["bench_stage"] = "▲ Error"
                     stream_state["bench_stage_cls"] = "save-indicator missing"
                     stream_state["bench_dirty"] = True
+                flush_runtime_status()
                 flush_benchmark_ui()
                 bench_feedback.set_text(str(exc))
                 bench_feedback.classes(replace="connection-feedback error")
                 append_log_line(f"[bench] Error: {exc}", force_bottom=True)
             finally:
                 stream_state["benchmarking"] = False
+                flush_runtime_status()
                 flush_terminal_log()
                 sync_ui_state()
 
@@ -2358,103 +2449,31 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             stream_state["env_cls"] = "save-indicator"
             conn_feedback.set_text("Disconnected from remote board.")
             conn_feedback.classes(replace="connection-feedback")
-            exec_status_pill.set_text("● Idle")
-            exec_status_pill.classes(replace="save-indicator")
+            with buffer_lock:
+                runtime_state.reset_idle()
+            flush_runtime_status()
             append_log_line(f"[ssh] Disconnected ({target})", force_bottom=True)
             flush_terminal_log()
             sync_ui_state()
 
-        async def handle_run_command() -> None:
-            if not session.is_connected:
-                conn_feedback.set_text("Connect to a remote board before running commands.")
-                conn_feedback.classes(replace="connection-feedback error")
-                return
-            if session.is_running:
-                return
-            if not sync_remote_dir_from_field():
-                return
-
-            command_str = str(cmd_input.value or "").strip()
-            if not command_str:
-                cmd_input.run_method("focus")
-                return
-
-            history: list[str] = stream_state["history"]
-            if not history or history[-1] != command_str:
-                history.append(command_str)
-            stream_state["history_idx"] = len(history)
-            cmd_input.set_value("")
-
-            active_dir = session.remote_dir
-            append_log_line(f"\n[{session.target_label} {active_dir}]$ {command_str}", force_bottom=True)
-            flush_terminal_log()
-
-            exec_status_pill.set_text("● Running…")
-            exec_status_pill.classes(replace="save-indicator saving")
-            run_btn.disable()
-            cancel_btn.set_visibility(True)
-            cancel_btn.enable()
-            connect_btn.disable()
-
-            try:
-                result = await run.io_bound(
-                    lambda: session.stream_command(
-                        command_str,
-                        remote_dir=active_dir,
-                        on_output=append_log_chunk,
-                    )
-                )
-                flush_terminal_log()
-                if result.cancelled:
-                    exec_status_pill.set_text("▲ Cancelled")
-                    exec_status_pill.classes(replace="save-indicator warning")
-                    append_log_line("[ssh] Command cancelled by user.", force_bottom=True)
-                elif result.exit_code == 0:
-                    exec_status_pill.set_text("● Exit 0")
-                    exec_status_pill.classes(replace="save-indicator saved")
-                else:
-                    code_txt = result.exit_code if result.exit_code is not None else "?"
-                    exec_status_pill.set_text(f"▲ Exit {code_txt}")
-                    exec_status_pill.classes(replace="save-indicator missing")
-                    append_log_line(f"[ssh] Command exited with status {code_txt}.", force_bottom=True)
-                flush_terminal_log()
-            except (SSHError, ValueError, OSError) as exc:
-                exec_status_pill.set_text("▲ Error")
-                exec_status_pill.classes(replace="save-indicator missing")
-                append_log_line(f"[ssh] Execution error: {exc}", force_bottom=True)
-                flush_terminal_log()
-            finally:
-                sync_ui_state()
-                cmd_input.run_method("focus")
-
         async def handle_cancel_command() -> None:
             cancelled = await run.io_bound(session.cancel_command)
             if cancelled:
-                exec_status_pill.set_text("▲ Cancelling…")
-                exec_status_pill.classes(replace="save-indicator warning")
+                with buffer_lock:
+                    runtime_state.status_text = "▲ Cancelling…"
+                    runtime_state.status_cls = "save-indicator warning"
+                    runtime_state.dirty = True
+                flush_runtime_status()
 
         def handle_clear_log() -> None:
             with buffer_lock:
                 log_buffer.clear()
                 stream_state["dirty"] = False
                 stream_state["force_bottom"] = False
+                runtime_state.fallback_warning = None
+                runtime_state.dirty = True
             terminal_output.set_value("")
-
-        def handle_history_up() -> None:
-            history: list[str] = stream_state["history"]
-            if not history:
-                return
-            idx = max(0, int(stream_state["history_idx"]) - 1)
-            stream_state["history_idx"] = idx
-            cmd_input.set_value(history[idx])
-
-        def handle_history_down() -> None:
-            history: list[str] = stream_state["history"]
-            if not history:
-                return
-            idx = min(len(history), int(stream_state["history_idx"]) + 1)
-            stream_state["history_idx"] = idx
-            cmd_input.set_value("" if idx >= len(history) else history[idx])
+            flush_runtime_status()
 
         def _is_ime_composing(event: Any) -> bool:
             args = getattr(event, "args", None)
@@ -2468,30 +2487,21 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
             if not _is_ime_composing(event):
                 await handle_connect()
 
-        async def handle_command_enter(event: Any) -> None:
-            if not _is_ime_composing(event):
-                await handle_run_command()
-
         connect_btn.on("click", handle_connect)
         resync_btn.on("click", handle_resync)
         setup_env_btn.on("click", handle_setup_env)
         disconnect_btn.on("click", handle_disconnect)
         run_bench_btn.on("click", handle_run_benchmark)
         stop_bench_btn.on("click", handle_cancel_command)
-        run_btn.on("click", handle_run_command)
-        cancel_btn.on("click", handle_cancel_command)
         clear_btn.on("click", handle_clear_log)
 
         for conn_field in (host_input, user_input, password_input, key_input, remote_dir_input):
             conn_field.on("keydown.enter", handle_connect_enter, ["isComposing"])
 
-        cmd_input.on("keydown.enter", handle_command_enter, ["isComposing"])
-        cmd_input.on("keydown.up.prevent", handle_history_up)
-        cmd_input.on("keydown.down.prevent", handle_history_down)
-
         def _tick_ui() -> None:
             flush_terminal_log()
             flush_benchmark_ui()
+            flush_runtime_status()
 
         sync_ui_state()
         ui.timer(0.08, _tick_ui)

@@ -13,6 +13,7 @@ from ui.history import (
     extract_run_row,
     load_local_reports,
 )
+from ui.runtime_status import STAGE_ORDER, RuntimeStatusState, detect_fallback_warning
 from ui.ssh_client import (
     DEFAULT_REMOTE_REPO_PATH,
     EVENT_PREFIX,
@@ -46,6 +47,8 @@ __all__ = [
     "EXCLUDE_DIRS",
     "EXCLUDE_SUFFIXES",
     "RUNTIME_INCLUDE",
+    "RuntimeStatusState",
+    "STAGE_ORDER",
     "SavedDevice",
     "SSHCommandRunningError",
     "SSHConnectionConfig",
@@ -59,6 +62,7 @@ __all__ = [
     "build_runtime_archive",
     "build_soak_timeseries_chart",
     "compute_runtime_hash",
+    "detect_fallback_warning",
     "export_rows_csv",
     "export_rows_markdown",
     "extract_run_row",

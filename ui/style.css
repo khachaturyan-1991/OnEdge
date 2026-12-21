@@ -292,6 +292,52 @@ div, header, main, section, nav, form, label, input, button, textarea, a, span, 
     white-space: nowrap;
 }
 
+.runtime-milestone-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-input);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-field-readonly);
+    box-shadow: var(--highlight-field-inner);
+}
+
+.runtime-milestone-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.runtime-stage-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.save-indicator.skipped {
+    opacity: 0.45;
+}
+
+.runtime-fallback-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: var(--radius-input);
+    border: 1px solid rgba(251, 191, 36, 0.34);
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    line-height: 1.4;
+    word-break: break-word;
+}
+
 .terminal-log-textarea.q-field--outlined .q-field__control {
     background: var(--surface-console) !important;
     border-radius: var(--radius-input) !important;
