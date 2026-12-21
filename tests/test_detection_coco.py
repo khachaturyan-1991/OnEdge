@@ -502,6 +502,37 @@ class TestDetectionCocoBenchmark(unittest.TestCase):
         self.assertFalse((run_dir_off / "failures.json").exists())
         self.assertFalse((run_dir_off / "samples").exists())
 
+    def test_coco_logs_loaded_image_count_and_raises_on_empty_dataset(self) -> None:
+        cfg = self._make_config(modes=["accuracy"])
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _MockDetectorModel(
+                p, processing=processing, detections_by_call=[]
+            ),
+        ):
+            with self.assertLogs("benchmark.tasks.detection_coco", level="INFO") as cm:
+                DetectionCocoBenchmark(cfg).run()
+        self.assertIn("Loaded 2 images from", "\n".join(cm.output))
+
+        empty_ann = self.tmp_path / "empty_annotations.json"
+        empty_ann.write_text(
+            json.dumps({"images": [], "annotations": [], "categories": [{"id": 1, "name": "person"}]}),
+            encoding="utf-8",
+        )
+        cfg_empty = self._make_config(
+            modes=["accuracy"],
+            extra_params={"annotations": str(empty_ann)},
+        )
+        with patch(
+            "benchmark.core.load_model",
+            side_effect=lambda p, processing=None: _MockDetectorModel(
+                p, processing=processing, detections_by_call=[]
+            ),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                DetectionCocoBenchmark(cfg_empty).run()
+        self.assertIn("Loaded 0 images", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 import json
+import logging
 import time
 from typing import Any, Optional
 
@@ -12,6 +13,8 @@ import numpy as np
 from typing_extensions import Self, final
 
 from processing.processing_core import EmptyProcessing, ProcessingCore
+
+logger = logging.getLogger(__name__)
 
 _VALID_LAYOUTS = ("NCHW", "NHWC")
 _CHANNEL_DIMS = (1, 3, 4)
@@ -149,17 +152,45 @@ class LoadCore(ABC):
                 f"load() not allowed in state {self._state.name}"
             )
 
-        self._load_model()
-        self._load_io_details()
-        self._resolve_input_layout()
-        self._prepare_output_order()
-        self.processing.configure_io(
-            input_details=dict(self.input_details),
-            output_details=dict(self.output_details),
-            input_dtypes=self._collect_input_dtypes(),
-            target_input_layout=self._target_input_layout,
+        model_path = getattr(self, "_model_path", None) or self.config.get(
+            "model_path", "<unknown>"
         )
+        try:
+            self._load_model()
+            self._load_io_details()
+            self._resolve_input_layout()
+            self._prepare_output_order()
+            self.processing.configure_io(
+                input_details=dict(self.input_details),
+                output_details=dict(self.output_details),
+                input_dtypes=self._collect_input_dtypes(),
+                target_input_layout=self._target_input_layout,
+            )
+        except Exception as exc:
+            try:
+                self._release_resources()
+            except Exception:
+                logger.exception(
+                    "Failed to release resources after load error in %s",
+                    type(self).__name__,
+                )
+            logger.error(
+                "Failed to load model (%s, path=%s): %s",
+                type(self).__name__,
+                model_path,
+                exc,
+            )
+            raise
+
         self._state = ModelState.LOADED
+        logger.info(
+            "Model successfully loaded (backend=%s, path=%s, inputs=%s, outputs=%s, layout=%s)",
+            type(self).__name__,
+            model_path,
+            dict(self.input_details),
+            dict(self.output_details),
+            self._target_input_layout,
+        )
 
     def _collect_input_dtypes(self) -> dict[str, Any]:
         input_dtypes = getattr(self, "input_dtypes", None)

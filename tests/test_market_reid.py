@@ -71,7 +71,9 @@ class TestMarket1501ParsingAndDataset(unittest.TestCase):
             ):
                 cv2.imwrite(str(g_dir / fname), dummy)
 
-            ds = Market1501Dataset(root_dir=root, max_queries=1, max_gallery=3)
+            with self.assertLogs("benchmark.datasets.market1501", level="INFO") as cm:
+                ds = Market1501Dataset(root_dir=root, max_queries=1, max_gallery=3)
+            self.assertIn("Loaded 4 images from", "\n".join(cm.output))
             self.assertEqual(len(ds.query_samples), 1)
             self.assertEqual(len(ds.gallery_samples), 3)
             self.assertEqual(len(ds), 4)
@@ -80,6 +82,12 @@ class TestMarket1501ParsingAndDataset(unittest.TestCase):
             items = list(ds)
             self.assertEqual(len(items), 4)
             self.assertEqual(items[0][0].shape, (32, 16, 3))
+
+            empty_root = Path(tmp) / "empty_ds"
+            (empty_root / "query").mkdir(parents=True)
+            (empty_root / "bounding_box_test").mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                Market1501Dataset(root_dir=empty_root)
 
 
 class TestEvaluateMarket1501Math(unittest.TestCase):

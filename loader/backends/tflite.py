@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,8 @@ import numpy as np
 
 from loader.load_core import LoadCore
 from processing.processing_core import ProcessingCore
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_INPUT_DTYPES: dict[str, np.dtype[Any]] = {
     "uint8": np.dtype(np.uint8),
@@ -137,13 +140,31 @@ class LoadTflite(LoadCore):
                 for dp in self._delegate_paths:
                     if not Path(dp).is_file():
                         raise FileNotFoundError(f"TFLite delegate not found: {dp}")
+                    logger.info("Delegate found: %s", dp)
+                    try:
+                        if self._delegate_options is not None:
+                            delegate = tflite.load_delegate(
+                                dp, options=self._delegate_options
+                            )
+                        else:
+                            delegate = tflite.load_delegate(dp)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Failed to load TFLite delegate '{dp}': {exc}"
+                        ) from exc
+                    if delegate is None:
+                        raise RuntimeError(
+                            f"TFLite load_delegate('{dp}') returned None"
+                        )
+                    self._delegates.append(delegate)
                     if self._delegate_options is not None:
-                        delegate = tflite.load_delegate(
-                            dp, options=self._delegate_options
+                        logger.info(
+                            "Delegate loaded: %s (options=%s)",
+                            dp,
+                            sorted(self._delegate_options.keys()),
                         )
                     else:
-                        delegate = tflite.load_delegate(dp)
-                    self._delegates.append(delegate)
+                        logger.info("Delegate loaded: %s", dp)
 
             kwargs: dict[str, Any] = {"model_path": str(path)}
             if self._delegates:

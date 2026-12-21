@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import logging
 from pathlib import Path
 import re
 from typing import Any
 
 from benchmark.datasets.base import DatasetAdapter
+
+logger = logging.getLogger(__name__)
 
 _MARKET_FILENAME_RE = re.compile(r"^(-?\d+)_c(\d+)")
 _IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})
@@ -118,6 +121,17 @@ class Market1501Dataset(DatasetAdapter):
         )
         self.gallery_samples: list[dict[str, Any]] = _scan_split_dir(
             g_path, "gallery", max_items=max_g
+        )
+        if not self.query_samples:
+            raise ValueError(f"Loaded 0 query images from {q_path}")
+        if not self.gallery_samples:
+            raise ValueError(f"Loaded 0 gallery images from {g_path}")
+        logger.info(
+            "Loaded %d images from %s (queries=%d, gallery=%d)",
+            len(self.query_samples) + len(self.gallery_samples),
+            root_path or q_path,
+            len(self.query_samples),
+            len(self.gallery_samples),
         )
 
     @property

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import shutil
 import time
@@ -15,6 +16,8 @@ from benchmark.tasks.failure_analysis import (
     analyze_image_detections,
     select_top_k_failures,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _import_cv2() -> Any:
@@ -116,6 +119,17 @@ class DetectionCocoBenchmark(BenchmarkCore):
         if self._max_samples is not None:
             img_ids = img_ids[: self._max_samples]
         self._img_ids = [int(img_id) for img_id in img_ids]
+        if not self._img_ids:
+            raise ValueError(
+                f"Loaded 0 images from COCO annotations '{self._annotations_path}' "
+                f"(images_dir='{self._images_dir}')"
+            )
+        logger.info(
+            "Loaded %d images from %s (annotations=%s)",
+            len(self._img_ids),
+            self._images_dir,
+            self._annotations_path,
+        )
 
         if self._explicit_class_id_map is not None:
             self._cat_id_map = dict(self._explicit_class_id_map)

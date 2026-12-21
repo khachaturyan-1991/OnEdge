@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import numpy as np
 
 from loader.load_core import LoadCore
 from processing.processing_core import ProcessingCore
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from qai_appbuilder import QNNContext
@@ -219,13 +222,27 @@ class LoadQCOM(LoadCore):
             "DETAILED": ProfilingLevel.DETAILED,
         }
 
-        QNNConfig.Config(
-            str(host_libs),
-            runtime_map[self._runtime],
-            log_level_map[self._log_level],
-            profiling_level_map[self._profiling_level],
+        try:
+            QNNConfig.Config(
+                str(host_libs),
+                runtime_map[self._runtime],
+                log_level_map[self._log_level],
+                profiling_level_map[self._profiling_level],
+            )
+            self._context = QNNContext(self._name, self._model_path)
+        except Exception as exc:
+            self._release_resources()
+            raise RuntimeError(
+                f"Failed to initialize QNN context for '{self._model_path}' "
+                f"(runtime={self._runtime}, dsp_arch={self._dsp_arch}): {exc}"
+            ) from exc
+        logger.info(
+            "QNN context initialized (name=%s, runtime=%s, dsp_arch=%s, path=%s)",
+            self._name,
+            self._runtime,
+            self._dsp_arch,
+            self._model_path,
         )
-        self._context = QNNContext(self._name, self._model_path)
 
     def _load_io_details(self) -> None:
         probed_inputs, probed_input_dtypes = _probe_context_io(

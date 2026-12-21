@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
+import sys
 from typing import Any
 
 from benchmark.config import load_benchmark_config
@@ -66,7 +68,16 @@ def _parse_modes_arg(raw_modes: list[str] | None) -> list[str] | None:
     return parsed
 
 
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_logging()
     args = build_parser().parse_args(argv)
     overrides: dict[str, Any] = {}
     if args.model_path is not None:
@@ -91,11 +102,13 @@ def main(argv: list[str] | None = None) -> int:
         config = load_benchmark_config(args.config, overrides=overrides)
         runner = create_benchmark(config, stream_json=True)
         report = runner.run()
-        print(format_summary_table(report))
+        print(format_summary_table(report), flush=True)
         report_path = Path(config.output.dir) / report.run_id / "report.json"
-        print(f"\nReport saved to: {report_path}")
+        print(f"\nReport saved to: {report_path}", flush=True)
         return 0
     except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        sys.stdout.flush()
         print(
             f"{EVENT_PREFIX}{json.dumps({'type': 'error', 'message': str(exc)}, separators=(',', ':'))}",
             flush=True,

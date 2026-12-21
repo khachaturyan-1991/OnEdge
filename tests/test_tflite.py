@@ -317,6 +317,56 @@ class TestLoadTflite(unittest.TestCase):
         )
         self.assertIsInstance(model2, LoadTflite)
 
+    def test_logging_for_model_load_delegate_discovery_and_delegate_load_failure(self) -> None:
+        so1 = self.tmp_path / "libneutron_delegate.so"
+        so1.write_bytes(b"so1")
+        load_delegate_mock = MagicMock(return_value="del1")
+        modules = _make_fake_tflite_modules(
+            lambda **kw: _FakeInterpreter(**kw),
+            load_delegate_mock,
+        )
+
+        cfg = self._write_config(
+            {
+                "delegate_path": str(so1),
+                "delegate_options": {"cache": "/tmp/cache"},
+            }
+        )
+        with patch.dict(sys.modules, modules):
+            with self.assertLogs("loader", level="INFO") as cm:
+                with LoadTflite(cfg):
+                    pass
+
+        joined = "\n".join(cm.output)
+        self.assertIn(f"Delegate found: {so1}", joined)
+        self.assertIn(f"Delegate loaded: {so1} (options=['cache'])", joined)
+        self.assertIn("Model successfully loaded", joined)
+
+        # Delegate load failure must raise RuntimeError (no silent CPU fallback) and release resources
+        failing_modules = _make_fake_tflite_modules(
+            lambda **kw: _FakeInterpreter(**kw),
+            MagicMock(side_effect=OSError("dlopen failed")),
+        )
+        loader = LoadTflite(cfg)
+        with patch.dict(sys.modules, failing_modules):
+            with self.assertLogs("loader", level="ERROR"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    loader.load()
+        self.assertIn("Failed to load TFLite delegate", str(ctx.exception))
+        self.assertIsNone(loader._interpreter)
+        self.assertEqual(loader._delegates, [])
+
+        # load_delegate returning None must also raise RuntimeError
+        none_modules = _make_fake_tflite_modules(
+            lambda **kw: _FakeInterpreter(**kw),
+            MagicMock(return_value=None),
+        )
+        loader2 = LoadTflite(cfg)
+        with patch.dict(sys.modules, none_modules):
+            with self.assertRaises(RuntimeError) as ctx2:
+                loader2.load()
+        self.assertIn("returned None", str(ctx2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
