@@ -367,6 +367,125 @@ class TestLoadTflite(unittest.TestCase):
                 loader2.load()
         self.assertIn("returned None", str(ctx2.exception))
 
+    def test_quantize_input_and_dequantize_output_int8(self) -> None:
+        created: list[_FakeInterpreter] = []
+        raw_out = np.array([[73, 78, -27]], dtype=np.int8)
+
+        def _factory(**kwargs: Any) -> _FakeInterpreter:
+            interp = _FakeInterpreter(
+                **kwargs,
+                input_details=[
+                    {
+                        "name": "images",
+                        "index": 0,
+                        "shape": [1, 1, 2, 1],
+                        "dtype": np.int8,
+                        "quantization": (1.0 / 255.0, -128),
+                    }
+                ],
+                output_details=[
+                    {
+                        "name": "head",
+                        "index": 1,
+                        "shape": [1, 3],
+                        "dtype": np.int8,
+                        "quantization": (0.2, 73),
+                    }
+                ],
+                output_tensors={1: raw_out},
+            )
+            created.append(interp)
+            return interp
+
+        modules = _make_fake_tflite_modules(_factory)
+        with patch.dict(sys.modules, modules):
+            with LoadTflite(self._write_config()) as model:
+                # 1) Float32 [0.0, 1.0] -> int8 [-128, 127]
+                x_f32 = np.array([[[[0.0], [1.0]]]], dtype=np.float32)
+                outputs = model.run(x_f32)
+                assert created[0].last_set_tensor is not None
+                sent = created[0].last_set_tensor[1]
+                self.assertEqual(sent.dtype, np.int8)
+                np.testing.assert_array_equal(sent, np.array([[[[-128], [127]]]], dtype=np.int8))
+
+                # Dequantized output: (q - 73) * 0.2
+                self.assertEqual(outputs[0].dtype, np.float32)
+                np.testing.assert_allclose(outputs[0], np.array([[0.0, 1.0, -20.0]], dtype=np.float32), atol=1e-5)
+
+                # 2) Already-int8 input passed through without double quantization
+                x_i8 = np.array([[[[-10], [20]]]], dtype=np.int8)
+                model.run(x_i8)
+                assert created[0].last_set_tensor is not None
+                np.testing.assert_array_equal(created[0].last_set_tensor[1], x_i8)
+
+                # 3) uint8 [0, 255] safely shifted to int8 [-128, 127]
+                x_u8 = np.array([[[[0], [255]]]], dtype=np.uint8)
+                model.run(x_u8)
+                assert created[0].last_set_tensor is not None
+                np.testing.assert_array_equal(
+                    created[0].last_set_tensor[1],
+                    np.array([[[[-128], [127]]]], dtype=np.int8),
+                )
+
+            # Quantization metadata cleared on close()
+            self.assertEqual(model._input_quantization, (0.0, 0))
+            self.assertEqual(model._output_quantization, [])
+
+        # 4) Explicit opt-out: quantize_inputs=False / dequantize_outputs=False
+        cfg_bypass = self._write_config({"quantize_inputs": False, "dequantize_outputs": False})
+        created.clear()
+        with patch.dict(sys.modules, modules):
+            with LoadTflite(cfg_bypass) as model:
+                outputs = model.run(np.array([[[[0.0], [1.0]]]], dtype=np.float32))
+                assert created[0].last_set_tensor is not None
+                np.testing.assert_array_equal(
+                    created[0].last_set_tensor[1],
+                    np.array([[[[0], [1]]]], dtype=np.int8),
+                )
+                self.assertEqual(outputs[0].dtype, np.int8)
+                np.testing.assert_array_equal(outputs[0], raw_out)
+
+    def test_float32_model_without_quantization_unchanged(self) -> None:
+        raw_out = np.array([[0.3, 0.7]], dtype=np.float32)
+        created: list[_FakeInterpreter] = []
+
+        def _factory(**kwargs: Any) -> _FakeInterpreter:
+            interp = _FakeInterpreter(
+                **kwargs,
+                input_details=[
+                    {
+                        "name": "images",
+                        "index": 0,
+                        "shape": [1, 1, 2, 1],
+                        "dtype": np.float32,
+                        "quantization": (0.0, 0),
+                    }
+                ],
+                output_details=[
+                    {
+                        "name": "out",
+                        "index": 1,
+                        "shape": [1, 2],
+                        "dtype": np.float32,
+                        "quantization": (0.0, 0),
+                    }
+                ],
+                output_tensors={1: raw_out},
+            )
+            created.append(interp)
+            return interp
+
+        modules = _make_fake_tflite_modules(_factory)
+        with patch.dict(sys.modules, modules):
+            with LoadTflite(self._write_config()) as model:
+                x = np.array([[[[0.25], [0.75]]]], dtype=np.float32)
+                outputs = model.run(x)
+                assert created[0].last_set_tensor is not None
+                self.assertEqual(created[0].last_set_tensor[1].dtype, np.float32)
+                np.testing.assert_array_equal(created[0].last_set_tensor[1], x)
+                self.assertEqual(outputs[0].dtype, np.float32)
+                np.testing.assert_array_equal(outputs[0], raw_out)
+
 
 if __name__ == "__main__":
     unittest.main()

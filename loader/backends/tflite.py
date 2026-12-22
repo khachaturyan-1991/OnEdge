@@ -67,6 +67,26 @@ def _validate_num_threads(value: Any) -> int | None:
     return value
 
 
+def _validate_bool_option(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name} {value!r}: expected bool")
+    return value
+
+
+def _parse_quantization(detail: dict[str, Any]) -> tuple[float, int]:
+    raw = detail.get("quantization")
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return (0.0, 0)
+    try:
+        scale = float(raw[0])
+        zero_point = int(raw[1])
+    except (TypeError, ValueError):
+        return (0.0, 0)
+    if not np.isfinite(scale) or scale <= 0.0:
+        return (0.0, 0)
+    return (scale, zero_point)
+
+
 def _import_tflite_interpreter() -> Any:
     try:
         import tflite_runtime.interpreter as tflite
@@ -114,6 +134,12 @@ class LoadTflite(LoadCore):
         self._config_input_dtype: np.dtype[Any] | None = _parse_input_dtype(
             self.config.get("input_dtype")
         )
+        self._quantize_inputs: bool = _validate_bool_option(
+            self.config.get("quantize_inputs", True), "quantize_inputs"
+        )
+        self._dequantize_outputs: bool = _validate_bool_option(
+            self.config.get("dequantize_outputs", True), "dequantize_outputs"
+        )
 
         self._interpreter: Any = None
         self._delegates: list[Any] = []
@@ -121,8 +147,10 @@ class LoadTflite(LoadCore):
         self._input_name: str = "input"
         self._input_shape: tuple[int, ...] = ()
         self._input_dtype: np.dtype[Any] = np.dtype(np.float32)
+        self._input_quantization: tuple[float, int] = (0.0, 0)
         self._output_indices: list[int] = []
         self._output_names: list[str] = []
+        self._output_quantization: list[tuple[float, int]] = []
         self.input_dtypes: dict[str, str] = {}
         self.output_dtypes: dict[str, str] = {}
 
@@ -206,6 +234,7 @@ class LoadTflite(LoadCore):
             if self._config_input_dtype is not None
             else np.dtype(raw_input["dtype"])
         )
+        self._input_quantization = _parse_quantization(raw_input)
 
         self.input_details = {self._input_name: self._input_shape}
         self.input_dtypes = {self._input_name: str(self._input_dtype)}
@@ -213,22 +242,51 @@ class LoadTflite(LoadCore):
         output_details: dict[str, tuple[int, ...]] = {}
         output_dtypes: dict[str, str] = {}
         output_indices: list[int] = []
+        output_quantization: list[tuple[float, int]] = []
         for idx, out_info in enumerate(raw_outputs):
             name = str(out_info.get("name") or f"output_{idx}")
             output_details[name] = tuple(int(dim) for dim in out_info["shape"])
             output_dtypes[name] = str(np.dtype(out_info["dtype"]))
             output_indices.append(int(out_info["index"]))
+            output_quantization.append(_parse_quantization(out_info))
 
         self.output_details = output_details
         self.output_dtypes = output_dtypes
         self._output_indices = output_indices
         self._output_names = list(output_details.keys())
+        self._output_quantization = output_quantization
 
     def _infer(self, x: Any) -> list[np.ndarray]:
         if self._interpreter is None or self._input_index is None:
             raise RuntimeError("TFLite interpreter is not loaded")
 
-        arr = np.ascontiguousarray(x, dtype=self._input_dtype)
+        src = np.asarray(x)
+        in_scale, in_zp = self._input_quantization
+        if (
+            self._quantize_inputs
+            and np.issubdtype(self._input_dtype, np.integer)
+            and in_scale > 0.0
+        ):
+            if src.dtype == self._input_dtype:
+                arr = np.ascontiguousarray(src)
+            elif np.issubdtype(src.dtype, np.floating):
+                info = np.iinfo(self._input_dtype)
+                q = np.rint(src.astype(np.float32, copy=False) / in_scale + in_zp)
+                arr = np.ascontiguousarray(
+                    np.clip(q, info.min, info.max), dtype=self._input_dtype
+                )
+            elif (
+                self._input_dtype == np.dtype(np.int8)
+                and src.dtype == np.dtype(np.uint8)
+                and abs(in_scale - (1.0 / 255.0)) < 1e-4
+                and in_zp == -128
+            ):
+                arr = np.ascontiguousarray(src.astype(np.int16) - 128, dtype=np.int8)
+            else:
+                arr = np.ascontiguousarray(src, dtype=self._input_dtype)
+        else:
+            arr = np.ascontiguousarray(src, dtype=self._input_dtype)
+
         if self._input_shape and all(
             isinstance(dim, int) and dim > 0 for dim in self._input_shape
         ):
@@ -239,10 +297,23 @@ class LoadTflite(LoadCore):
 
         self._interpreter.set_tensor(self._input_index, arr)
         self._interpreter.invoke()
-        return [
-            np.asarray(self._interpreter.get_tensor(idx)).copy()
-            for idx in self._output_indices
-        ]
+
+        outputs: list[np.ndarray] = []
+        for idx, (out_scale, out_zp) in zip(
+            self._output_indices, self._output_quantization
+        ):
+            out = np.asarray(self._interpreter.get_tensor(idx))
+            if (
+                self._dequantize_outputs
+                and np.issubdtype(out.dtype, np.integer)
+                and out_scale > 0.0
+            ):
+                outputs.append(
+                    (out.astype(np.float32) - float(out_zp)) * float(out_scale)
+                )
+            else:
+                outputs.append(out.copy())
+        return outputs
 
     def _release_resources(self) -> None:
         self._interpreter = None
@@ -251,8 +322,10 @@ class LoadTflite(LoadCore):
         self._input_name = "input"
         self._input_shape = ()
         self._input_dtype = np.dtype(np.float32)
+        self._input_quantization = (0.0, 0)
         self._output_indices = []
         self._output_names = []
+        self._output_quantization = []
         self.input_dtypes = {}
         self.output_dtypes = {}
         self.input_details = {}
