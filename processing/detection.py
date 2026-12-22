@@ -101,6 +101,9 @@ _DEFAULT_YOLOV7_ANCHORS: dict[int, list[list[float]]] = {
     32: [[142.0, 110.0], [192.0, 243.0], [459.0, 401.0]],
 }
 
+_PPU_TYPE0_RECORD_BYTES = 32
+_VALID_PPU_MODES = ("auto", "type0", "off")
+
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     """Numerically stable element-wise sigmoid."""
@@ -265,6 +268,12 @@ class YoloV7(ProcessingCore):
         self.single_output_decoded: bool | None = (
             None if raw_single_decoded is None else bool(raw_single_decoded)
         )
+        raw_ppu_mode = str(params.get("ppu_mode", "auto")).strip().lower()
+        if raw_ppu_mode not in _VALID_PPU_MODES:
+            raise ValueError(
+                f"Invalid ppu_mode {raw_ppu_mode!r}; expected one of {_VALID_PPU_MODES}"
+            )
+        self.ppu_mode: str = raw_ppu_mode
 
         raw_anchors = params.get("anchors") or _DEFAULT_YOLOV7_ANCHORS
         self.anchors: dict[int, np.ndarray] = {
@@ -426,6 +435,162 @@ class YoloV7(ProcessingCore):
             offset += size
         return outputs
 
+    def _is_ppu_type0_output(self, output: np.ndarray) -> bool:
+        """Return True when `output` unambiguously matches DEEPX PPU type-0 layout."""
+        arr = np.asarray(output)
+        if arr.dtype != np.uint8 or arr.size == 0:
+            return False
+
+        if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == _PPU_TYPE0_RECORD_BYTES:
+            matches_shape = arr.shape[1] > 0
+        elif arr.ndim == 2 and arr.shape[1] == _PPU_TYPE0_RECORD_BYTES:
+            matches_shape = arr.shape[0] > 0
+        elif arr.ndim == 1 and arr.shape[0] % _PPU_TYPE0_RECORD_BYTES == 0:
+            matches_shape = True
+        else:
+            matches_shape = False
+
+        if not matches_shape:
+            return False
+
+        # Never misclassify dense `(N, 5+C)` or `(1, N, 5+C)` outputs when C==27.
+        c_dim = 5 + self.num_classes
+        if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == c_dim:
+            return False
+        if arr.ndim == 2 and arr.shape[1] == c_dim and arr.shape[0] != 1:
+            return False
+
+        # Never misclassify a dense raw 3-head tensor that happens to be divisible by 32.
+        try:
+            expected_raw_size = sum(int(np.prod(s)) for s in self._raw_head_shapes())
+        except ValueError:
+            expected_raw_size = -1
+        if arr.size == expected_raw_size:
+            return False
+
+        return True
+
+    def _decode_ppu_output(
+        self, output: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode DEEPX PPU type-0 (32-byte DeviceBoundingBox_t) records."""
+        empty = (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int64),
+        )
+        arr = np.asarray(output)
+        if arr.size == 0:
+            return empty
+
+        if arr.dtype == np.uint8:
+            if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == _PPU_TYPE0_RECORD_BYTES:
+                records = arr[0]
+            elif arr.ndim == 2 and arr.shape[1] == _PPU_TYPE0_RECORD_BYTES:
+                records = arr
+            elif arr.ndim == 1 and arr.shape[0] % _PPU_TYPE0_RECORD_BYTES == 0:
+                records = arr.reshape(-1, _PPU_TYPE0_RECORD_BYTES)
+            else:
+                raise ValueError(
+                    f"Unsupported PPU type-0 uint8 output shape {arr.shape}; "
+                    f"expected (1, N, 32), (N, 32), or (N*32,)"
+                )
+        else:
+            if arr.nbytes % _PPU_TYPE0_RECORD_BYTES != 0:
+                raise ValueError(
+                    f"Unsupported PPU type-0 output shape {arr.shape} dtype={arr.dtype}; "
+                    f"byte size {arr.nbytes} is not divisible by {_PPU_TYPE0_RECORD_BYTES}"
+                )
+            records = np.ascontiguousarray(arr).view(np.uint8).reshape(-1, _PPU_TYPE0_RECORD_BYTES)
+
+        num_records = records.shape[0]
+        if num_records == 0:
+            return empty
+
+        # DeviceBoundingBox_t (32 bytes):
+        #   [0:16]  float32 x, y, w, h (already sigmoid-activated)
+        #   [16:20] uint8   grid_y, grid_x, box_idx, layer_idx
+        #   [20:24] float32 score
+        #   [24:28] uint32  label (class_id)
+        #   [28:32] padding
+        scores = np.ascontiguousarray(records[:, 20:24]).view(np.float32).reshape(num_records)
+        meta = records[:, 16:20]
+        layer_idx = meta[:, 3]
+
+        sorted_strides = sorted(self.anchors.keys())
+        num_layers = len(sorted_strides)
+        valid = (
+            np.isfinite(scores)
+            & (scores > 0.0)
+            & (scores >= self.score_threshold)
+            & (layer_idx < num_layers)
+        )
+        if not np.any(valid):
+            return empty
+
+        records_v = records[valid]
+        scores_v = scores[valid]
+        meta_v = meta[valid]
+        grid_y = meta_v[:, 0].astype(np.float32)
+        grid_x = meta_v[:, 1].astype(np.float32)
+        box_idx = meta_v[:, 2].astype(np.int64)
+        layer_v = meta_v[:, 3].astype(np.int64)
+
+        # Guard box_idx bounds against each layer's anchor table.
+        anchor_counts = np.asarray(
+            [int(len(self.anchors[s])) for s in sorted_strides], dtype=np.int64
+        )
+        valid_anchor = (box_idx >= 0) & (box_idx < anchor_counts[layer_v])
+        if not np.all(valid_anchor):
+            if not np.any(valid_anchor):
+                return empty
+            records_v = records_v[valid_anchor]
+            scores_v = scores_v[valid_anchor]
+            grid_y = grid_y[valid_anchor]
+            grid_x = grid_x[valid_anchor]
+            box_idx = box_idx[valid_anchor]
+            layer_v = layer_v[valid_anchor]
+
+        xywh = np.ascontiguousarray(records_v[:, 0:16]).view(np.float32).reshape(-1, 4)
+        finite_xywh = np.all(np.isfinite(xywh), axis=1)
+        if not np.all(finite_xywh):
+            if not np.any(finite_xywh):
+                return empty
+            records_v = records_v[finite_xywh]
+            scores_v = scores_v[finite_xywh]
+            grid_y = grid_y[finite_xywh]
+            grid_x = grid_x[finite_xywh]
+            box_idx = box_idx[finite_xywh]
+            layer_v = layer_v[finite_xywh]
+            xywh = xywh[finite_xywh]
+
+        class_ids = np.ascontiguousarray(records_v[:, 24:28]).view(np.uint32).reshape(-1).astype(np.int64)
+
+        strides_arr = np.asarray(sorted_strides, dtype=np.float32)
+        max_anchors = int(np.max(anchor_counts))
+        anchor_table = np.zeros((num_layers, max_anchors, 2), dtype=np.float32)
+        for li, stride in enumerate(sorted_strides):
+            a = self.anchors[stride]
+            anchor_table[li, : len(a), :] = a
+
+        stride_v = strides_arr[layer_v]
+        anchor_wh = anchor_table[layer_v, box_idx]
+
+        cx = (xywh[:, 0] * 2.0 - 0.5 + grid_x) * stride_v
+        cy = (xywh[:, 1] * 2.0 - 0.5 + grid_y) * stride_v
+        bw = (xywh[:, 2] * 2.0) ** 2 * anchor_wh[:, 0]
+        bh = (xywh[:, 3] * 2.0) ** 2 * anchor_wh[:, 1]
+
+        boxes = np.stack(
+            (cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5),
+            axis=-1,
+        ).astype(np.float32, copy=False)
+        return (
+            boxes,
+            scores_v.astype(np.float32, copy=False),
+            class_ids,
+        )
+
     def _is_single_output_decoded(self, output: np.ndarray) -> bool:
         if self.single_output_decoded is not None:
             return self.single_output_decoded
@@ -528,7 +693,11 @@ class YoloV7(ProcessingCore):
 
         if len(head_list) == 1:
             single = head_list[0]
-            if self._is_single_output_decoded(single):
+            if self.ppu_mode == "type0" or (
+                self.ppu_mode == "auto" and self._is_ppu_type0_output(single)
+            ):
+                boxes, scores, class_ids = self._decode_ppu_output(single)
+            elif self._is_single_output_decoded(single):
                 boxes, scores, class_ids = self._decode_single_output(single)
             else:
                 raw_heads = self._split_raw_heads(single)
@@ -592,6 +761,20 @@ class YoloV7(ProcessingCore):
 YoloV7_ONNX = YoloV7
 
 
+class YoloV7PPU(YoloV7):
+    """YOLOv7 processor defaulting to DEEPX PPU type-0 candidate decoding."""
+
+    def __init__(self, config: dict | None = None) -> None:
+        cfg = dict(config or {})
+        if isinstance(cfg.get("processing"), dict):
+            proc_cfg = dict(cfg["processing"])
+            proc_cfg.setdefault("ppu_mode", "type0")
+            cfg["processing"] = proc_cfg
+        else:
+            cfg.setdefault("ppu_mode", "type0")
+        super().__init__(cfg)
+
+
 class YoloV8(ProcessingCore):
 
     output_layout: str | None = "NHWC"
@@ -621,6 +804,12 @@ class YoloV8(ProcessingCore):
         self.single_output_decoded: bool | None = (
             None if raw_single_decoded is None else bool(raw_single_decoded)
         )
+        raw_ppu_mode = str(params.get("ppu_mode", "auto")).strip().lower()
+        if raw_ppu_mode not in _VALID_PPU_MODES:
+            raise ValueError(
+                f"Invalid ppu_mode {raw_ppu_mode!r}; expected one of {_VALID_PPU_MODES}"
+            )
+        self.ppu_mode: str = raw_ppu_mode
 
     def configure_io(
         self,

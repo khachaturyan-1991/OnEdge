@@ -72,7 +72,7 @@ def _ensure_cv2() -> Any:
 
 _ensure_cv2()
 
-from processing.detection import YoloV7, YoloV7_ONNX, _nms_boxes  # noqa: E402
+from processing.detection import YoloV7, YoloV7PPU, YoloV7_ONNX, _nms_boxes  # noqa: E402
 from processing.registry import get_processing  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +81,30 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _inv_sigmoid(p: float) -> float:
     p_clipped = min(max(p, 1e-6), 1.0 - 1e-6)
     return float(np.log(p_clipped / (1.0 - p_clipped)))
+
+
+def _pack_ppu_type0_record(
+    buf: np.ndarray,
+    index: int,
+    *,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    grid_y: int,
+    grid_x: int,
+    box_idx: int,
+    layer_idx: int,
+    score: float,
+    label: int,
+) -> None:
+    """Pack one 32-byte DEEPX PPU type-0 DeviceBoundingBox_t record into `buf[index]`."""
+    rec = np.zeros((32,), dtype=np.uint8)
+    rec[0:16] = np.asarray([x, y, w, h], dtype=np.float32).view(np.uint8)
+    rec[16:20] = np.asarray([grid_y, grid_x, box_idx, layer_idx], dtype=np.uint8)
+    rec[20:24] = np.asarray([score], dtype=np.float32).view(np.uint8)
+    rec[24:28] = np.asarray([label], dtype=np.uint32).view(np.uint8)
+    buf[index] = rec
 
 
 class TestYoloV7Processing(unittest.TestCase):
@@ -357,6 +381,159 @@ class TestYoloV7Processing(unittest.TestCase):
         self.assertEqual(scores.dtype, np.float32)
         self.assertEqual(class_ids.shape, (0,))
         self.assertEqual(class_ids.dtype, np.int64)
+
+    def test_ppu_type0_decode_nms_and_letterbox_rescale(self) -> None:
+        # 480x640 image letterboxed to 640x640: scale=1.0, pad_x=0, pad_y=80
+        buf = np.zeros((160, 32), dtype=np.uint8)
+
+        # Record 0: stride-32 (layer 2), anchor 0 ([142, 110]), grid (gx=10, gy=10), class 7
+        # cx = (0.5*2 - 0.5 + 10) * 32 = 336, cy = 336, bw = 142, bh = 110
+        # padded [265, 281, 407, 391] -> orig [265, 201, 407, 311]
+        _pack_ppu_type0_record(
+            buf, 0,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=0, layer_idx=2,
+            score=0.82, label=7,
+        )
+        # Record 1: same class (7) overlapping Record 0, lower score -> suppressed by NMS
+        _pack_ppu_type0_record(
+            buf, 1,
+            x=0.52, y=0.51, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=0, layer_idx=2,
+            score=0.61, label=7,
+        )
+        # Record 2: different class (2) same location -> kept by class-aware NMS
+        _pack_ppu_type0_record(
+            buf, 2,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=0, layer_idx=2,
+            score=0.73, label=2,
+        )
+        # Record 3: stride-8 (layer 0), anchor 1 ([19, 36]), grid (gx=12, gy=15), class 0
+        # cx = (0.5*2 - 0.5 + 12) * 8 = 100, cy = 124, bw = 19, bh = 36
+        # padded [90.5, 106, 109.5, 142] -> orig [90.5, 26, 109.5, 62]
+        _pack_ppu_type0_record(
+            buf, 3,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=15, grid_x=12, box_idx=1, layer_idx=0,
+            score=0.55, label=0,
+        )
+        # Record 4: stride-16 (layer 1), anchor 2 ([72, 146]), grid (gx=10, gy=10), corrupt layer_idx=9 -> ignored
+        _pack_ppu_type0_record(
+            buf, 4,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=2, layer_idx=9,
+            score=0.95, label=1,
+        )
+        # Record 5: valid layer_idx=1 but out-of-bounds box_idx=7 -> ignored
+        _pack_ppu_type0_record(
+            buf, 5,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=7, layer_idx=1,
+            score=0.90, label=3,
+        )
+        # Remaining rows (6..159) are zero-padded.
+
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        # (1, 160, 32) uint8 via YoloV7 auto-detect
+        proc_auto = YoloV7({"image_size": [640, 640], "score_threshold": 0.25, "iou_threshold": 0.45})
+        proc_auto.preprocess(img)
+        boxes, scores, class_ids = proc_auto.postprocess([buf[None, ...]])
+
+        self.assertEqual(boxes.shape, (3, 4))
+        self.assertEqual(boxes.dtype, np.float32)
+        self.assertEqual(scores.shape, (3,))
+        self.assertEqual(scores.dtype, np.float32)
+        self.assertEqual(class_ids.shape, (3,))
+        self.assertEqual(class_ids.dtype, np.int64)
+
+        np.testing.assert_array_equal(class_ids, np.array([7, 2, 0], dtype=np.int64))
+        np.testing.assert_allclose(scores, np.array([0.82, 0.73, 0.55], dtype=np.float32), atol=1e-5)
+        np.testing.assert_allclose(
+            boxes,
+            np.array(
+                [
+                    [265.0, 201.0, 407.0, 311.0],
+                    [265.0, 201.0, 407.0, 311.0],
+                    [90.5, 26.0, 109.5, 62.0],
+                ],
+                dtype=np.float32,
+            ),
+            atol=1e-4,
+        )
+
+        # 1D flat (5120,) uint8 buffer via YoloV7PPU produces identical results
+        proc_ppu = YoloV7PPU({"image_size": [640, 640], "score_threshold": 0.25, "iou_threshold": 0.45})
+        proc_ppu.preprocess(img)
+        b_flat, s_flat, c_flat = proc_ppu.postprocess(buf.reshape(-1))
+        np.testing.assert_allclose(b_flat, boxes, atol=1e-5)
+        np.testing.assert_allclose(s_flat, scores, atol=1e-5)
+        np.testing.assert_array_equal(c_flat, class_ids)
+
+    def test_ppu_type0_empty_and_score_threshold_filter(self) -> None:
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        empty_buf = np.zeros((1, 160, 32), dtype=np.uint8)
+
+        proc_empty = YoloV7PPU({"image_size": [640, 640], "score_threshold": 0.25})
+        proc_empty.preprocess(img)
+        boxes, scores, class_ids = proc_empty.postprocess([empty_buf])
+        self.assertEqual(boxes.shape, (0, 4))
+        self.assertEqual(boxes.dtype, np.float32)
+        self.assertEqual(scores.shape, (0,))
+        self.assertEqual(scores.dtype, np.float32)
+        self.assertEqual(class_ids.shape, (0,))
+        self.assertEqual(class_ids.dtype, np.int64)
+
+        # Runtime score_threshold stricter than compile-time PPU conf_thres
+        buf = np.zeros((160, 32), dtype=np.uint8)
+        _pack_ppu_type0_record(
+            buf, 0,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=10, grid_x=10, box_idx=0, layer_idx=2,
+            score=0.35, label=4,
+        )
+        _pack_ppu_type0_record(
+            buf, 1,
+            x=0.5, y=0.5, w=0.5, h=0.5,
+            grid_y=5, grid_x=5, box_idx=0, layer_idx=1,
+            score=0.78, label=2,
+        )
+        proc_strict = YoloV7PPU({"image_size": [640, 640], "score_threshold": 0.6})
+        proc_strict.preprocess(img)
+        boxes_s, scores_s, cls_s = proc_strict.postprocess([buf[None, ...]])
+        self.assertEqual(boxes_s.shape, (1, 4))
+        self.assertEqual(int(cls_s[0]), 2)
+        np.testing.assert_allclose(scores_s, np.array([0.78], dtype=np.float32), atol=1e-5)
+
+    def test_ppu_registry_configure_io_and_modes(self) -> None:
+        self.assertIs(get_processing("yolov7_ppu"), YoloV7PPU)
+        self.assertIs(get_processing("yolo_ppu"), YoloV7PPU)
+
+        proc = YoloV7PPU({})
+        self.assertEqual(proc.ppu_mode, "type0")
+        proc.configure_io(
+            input_details={"input": (1, 416, 416, 3)},
+            output_details={"output": (1, 160, 32)},
+            input_dtypes={"input": np.uint8},
+            target_input_layout="NHWC",
+        )
+        self.assertEqual(proc.image_size, (416, 416))
+        self.assertTrue(proc.input_normalized_in_model)
+
+        # ppu_mode="off" disables auto PPU detection
+        proc_off = YoloV7({"image_size": [640, 640], "ppu_mode": "off"})
+        proc_off.preprocess(np.zeros((480, 640, 3), dtype=np.uint8))
+        with self.assertRaises(ValueError):
+            proc_off.postprocess([np.zeros((1, 160, 32), dtype=np.uint8)])
+
+        # Invalid ppu_mode raises ValueError
+        with self.assertRaises(ValueError):
+            YoloV7({"ppu_mode": "invalid"})
+
+        # Dense (1, N, 32) when num_classes==27 (5+27==32) must not trigger auto PPU
+        proc_c27 = YoloV7({"num_classes": 27, "ppu_mode": "auto"})
+        self.assertFalse(proc_c27._is_ppu_type0_output(np.zeros((1, 100, 32), dtype=np.uint8)))
 
 
 if __name__ == "__main__":

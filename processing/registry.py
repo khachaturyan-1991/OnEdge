@@ -10,6 +10,8 @@ _PROCESSING_IMPORTS: dict[str, tuple[str, str]] = {
     "mobilenetv2": ("processing.classification", "MobilenetV2"),
     "yolov7": ("processing.detection", "YoloV7"),
     "yolov7_onnx": ("processing.detection", "YoloV7_ONNX"),
+    "yolov7_ppu": ("processing.detection", "YoloV7PPU"),
+    "yolo_ppu": ("processing.detection", "YoloV7PPU"),
     "yolo_3head": ("processing.detection", "YoloV7"),
     "yolov8": ("processing.detection", "YoloV8"),
     "yolov8_pose": ("processing.detection", "YoloV8Pose"),
