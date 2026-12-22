@@ -547,6 +547,110 @@ class TestBenchmarkCore(unittest.TestCase):
         self.assertEqual(len(err_events), 1)
         self.assertIn("NeutronGraph preparation failed", err_events[0]["message"])
 
+    def test_three_stage_fps_active_and_noop_postprocessing(self) -> None:
+        from loader.load_core import InferenceResult
+
+        # 1) Active postprocessing with deterministic timings: pre=5ms, infer=20ms, post=5ms
+        cfg_active = BenchmarkConfig(
+            run_name="stage_fps_active",
+            model=ModelConfig(path=str(self.tmp_path / "m.onnx")),
+            processing=ProcessingConfig(name="fake_active"),
+            benchmark=BenchmarkSettings(
+                modes=["latency"],
+                warmup_runs=0,
+                latency_runs=3,
+                show_progress=False,
+            ),
+            telemetry=TelemetryConfig(enabled=False),
+            output=OutputConfig(dir=str(self.tmp_path / "stage_out")),
+        )
+
+        class _TimedMockModel(_DummyLoadModel):
+            def __init__(self, config_path: str, processing: Any = None, *, post_ms: float = 5.0) -> None:
+                super().__init__(config_path, processing=processing)
+                self._post_ms = post_ms
+
+            def _execute_pipeline(self, x: Any) -> InferenceResult:
+                return InferenceResult(
+                    output=[np.zeros((1, 10), dtype=np.float32)],
+                    raw_outputs=[np.zeros((1, 10), dtype=np.float32)],
+                    timings={
+                        "preprocess_ms": 5.0,
+                        "infer_ms": 20.0,
+                        "postprocess_ms": self._post_ms,
+                        "total_ms": 25.0 + self._post_ms,
+                    },
+                )
+
+        with (
+            patch("benchmark.core.get_processing", return_value=_FakeImageProcessing),
+            patch(
+                "benchmark.core.load_model",
+                side_effect=lambda p, proc=None: _TimedMockModel(p, proc, post_ms=5.0),
+            ),
+            self.assertLogs("benchmark.core", level="INFO") as cm,
+        ):
+            report = SyntheticBenchmark(cfg_active).run()
+
+        lat = report.latency
+        assert lat is not None
+        self.assertAlmostEqual(lat.model_fps, 50.0, places=5)        # 1000 / 20
+        self.assertAlmostEqual(lat.postprocess_fps, 200.0, places=5) # 1000 / 5
+        self.assertAlmostEqual(lat.combined_fps, 40.0, places=5)     # 1000 / (20 + 5)
+        self.assertAlmostEqual(lat.fps, 1000.0 / 30.0, places=5)     # 1000 / 30
+
+        log_text = "\n".join(cm.output)
+        self.assertIn(
+            "Stage FPS — Model: 50.00 | Postprocess: 200.00 | Combined (Model+Post): 40.00",
+            log_text,
+        )
+        summary_str = format_summary_table(report)
+        self.assertIn("Stage FPS (model/post/combined): 50.00 / 200.00 / 40.00", summary_str)
+
+        report_json = json.loads(
+            (Path(cfg_active.output.dir) / report.run_id / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertAlmostEqual(report_json["latency"]["model_fps"], 50.0, places=5)
+        self.assertAlmostEqual(report_json["latency"]["postprocess_fps"], 200.0, places=5)
+        self.assertAlmostEqual(report_json["latency"]["combined_fps"], 40.0, places=5)
+
+        # 2) No-op postprocessing (EmptyProcessing / postprocess_ms == 0.0)
+        cfg_noop = BenchmarkConfig(
+            run_name="stage_fps_noop",
+            model=ModelConfig(path=str(self.tmp_path / "m.onnx")),
+            processing=ProcessingConfig(name="none"),
+            benchmark=BenchmarkSettings(
+                modes=["latency"],
+                warmup_runs=0,
+                latency_runs=3,
+                show_progress=False,
+            ),
+            telemetry=TelemetryConfig(enabled=False),
+            output=OutputConfig(dir=str(self.tmp_path / "stage_out_noop")),
+        )
+        with (
+            patch(
+                "benchmark.core.load_model",
+                side_effect=lambda p, proc=None: _TimedMockModel(p, proc, post_ms=0.0),
+            ),
+            self.assertLogs("benchmark.core", level="INFO") as cm_noop,
+        ):
+            rep_noop = SyntheticBenchmark(cfg_noop).run()
+
+        lat_noop = rep_noop.latency
+        assert lat_noop is not None
+        self.assertAlmostEqual(lat_noop.model_fps, 50.0, places=5)
+        self.assertIsNone(lat_noop.postprocess_fps)
+        self.assertAlmostEqual(lat_noop.combined_fps, 50.0, places=5)
+        self.assertIn(
+            "Stage FPS — Model: 50.00 | Postprocess: N/A | Combined (Model+Post): 50.00",
+            "\n".join(cm_noop.output),
+        )
+        self.assertIn(
+            "Stage FPS (model/post/combined): 50.00 / N/A / 50.00",
+            format_summary_table(rep_noop),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,11 +111,21 @@ class TestStreamJson(unittest.TestCase):
             self.assertIn(("soak", "started"), stage_pairs)
             self.assertIn(("soak", "done"), stage_pairs)
 
+            lat_done = next(
+                e for e in events if e.get("type") == "stage" and e.get("stage") == "latency" and e.get("status") == "done"
+            )
+            self.assertIn("model_fps", lat_done)
+            self.assertIn("postprocess_fps", lat_done)
+            self.assertIn("combined_fps", lat_done)
+
             complete_evt = events[-1]
             self.assertEqual(complete_evt["run_id"], report.run_id)
             report_path = Path(complete_evt["report_path"])
             self.assertTrue(report_path.is_file())
             self.assertIsNotNone(complete_evt["summary"]["latency_p50_ms"])
+            self.assertIn("model_fps", complete_evt["summary"])
+            self.assertIn("postprocess_fps", complete_evt["summary"])
+            self.assertIn("combined_fps", complete_evt["summary"])
             self.assertIsNotNone(complete_evt["summary"]["soak_fps"])
 
     def test_main_cli_stream_json_flag_emits_events_and_error_on_failure(self) -> None:

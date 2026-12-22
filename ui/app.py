@@ -701,6 +701,9 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                                 ui.label("Latency (p50 / p95 / p99)").classes("summary-metric-label")
                                 sum_latency_val = ui.label("—").classes("summary-metric-value")
                             with ui.element("div").classes("summary-metric"):
+                                ui.label("Stage FPS (Model / Post / Combined)").classes("summary-metric-label")
+                                sum_stage_fps_val = ui.label("—").classes("summary-metric-value")
+                            with ui.element("div").classes("summary-metric"):
                                 ui.label("Soak FPS").classes("summary-metric-label")
                                 sum_soak_val = ui.label("—").classes("summary-metric-value")
                             with ui.element("div").classes("summary-metric"):
@@ -789,6 +792,9 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                 {"name": "task", "label": "Task", "field": "task", "align": "left", "sortable": True},
                 {"name": "latency_p50_ms", "label": "p50 (ms)", "field": "latency_p50_ms", "align": "right", "sortable": True},
                 {"name": "latency_p95_ms", "label": "p95 (ms)", "field": "latency_p95_ms", "align": "right", "sortable": True},
+                {"name": "model_fps", "label": "Model FPS", "field": "model_fps", "align": "right", "sortable": True},
+                {"name": "postprocess_fps", "label": "Post FPS", "field": "postprocess_fps", "align": "right", "sortable": True},
+                {"name": "combined_fps", "label": "Combined FPS", "field": "combined_fps", "align": "right", "sortable": True},
                 {"name": "soak_fps", "label": "Soak FPS", "field": "soak_fps", "align": "right", "sortable": True},
                 {"name": "peak_temp_c", "label": "Peak Temp (°C)", "field": "peak_temp_c", "align": "right", "sortable": True},
                 {"name": "avg_power_w", "label": "Avg Power (W)", "field": "avg_power_w", "align": "right", "sortable": True},
@@ -932,6 +938,9 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                                 ui.select(
                                     options={
                                         "latency_p50_ms": "Latency p50 (ms)",
+                                        "model_fps": "Model FPS",
+                                        "postprocess_fps": "Postprocess FPS",
+                                        "combined_fps": "Combined FPS",
                                         "soak_fps": "Soak FPS",
                                         "latency_fps": "Latency FPS",
                                         "fps_per_watt": "FPS / Watt",
@@ -956,6 +965,9 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                     ("latency_p95_ms", 2),
                     ("latency_p99_ms", 2),
                     ("latency_fps", 2),
+                    ("model_fps", 2),
+                    ("postprocess_fps", 2),
+                    ("combined_fps", 2),
                     ("soak_fps", 2),
                     ("peak_temp_c", 1),
                     ("avg_power_w", 2),
@@ -2386,6 +2398,18 @@ def register_routes(app: Any, run: Any, ui: Any, PlainTextResponse: Any) -> None
                         sum_latency_val.set_text(f"{p50:.2f} / {p95:.2f} / {p99:.2f} ms")
                     else:
                         sum_latency_val.set_text("—")
+
+                    m_fps = summary.get("model_fps")
+                    p_fps = summary.get("postprocess_fps")
+                    c_fps = summary.get("combined_fps")
+                    if m_fps is not None or p_fps is not None or c_fps is not None:
+                        sum_stage_fps_val.set_text(
+                            f"{f'{m_fps:.2f}' if m_fps is not None else 'N/A'} / "
+                            f"{f'{p_fps:.2f}' if p_fps is not None else 'N/A'} / "
+                            f"{f'{c_fps:.2f}' if c_fps is not None else 'N/A'}"
+                        )
+                    else:
+                        sum_stage_fps_val.set_text("—")
 
                     soak_fps = summary.get("soak_fps")
                     sum_soak_val.set_text(f"{soak_fps:.2f} FPS" if soak_fps is not None else "—")

@@ -24,6 +24,10 @@ class LatencyMetrics:
     mean_infer_ms: float
     mean_postprocess_ms: float
     fps: float
+    model_fps: float | None = None
+    postprocess_fps: float | None = None
+    combined_fps: float | None = None
+    mean_infer_postprocess_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,12 @@ def format_summary_table(report: BenchmarkReport) -> str:
                     f"{lat.mean_preprocess_ms:.2f} / "
                     f"{lat.mean_infer_ms:.2f} / "
                     f"{lat.mean_postprocess_ms:.2f} ms"
+                ),
+                (
+                    f"  Stage FPS (model/post/combined): "
+                    f"{f'{lat.model_fps:.2f}' if lat.model_fps is not None else 'N/A'} / "
+                    f"{f'{lat.postprocess_fps:.2f}' if lat.postprocess_fps is not None else 'N/A'} / "
+                    f"{f'{lat.combined_fps:.2f}' if lat.combined_fps is not None else 'N/A'}"
                 ),
             ]
         )

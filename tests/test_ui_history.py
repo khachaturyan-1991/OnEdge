@@ -190,9 +190,37 @@ class TestLoadLocalReportsAndExtraction(unittest.TestCase):
         syn_row = extract_run_row(syn_rep, "syn_1")
         self.assertEqual(syn_row["task"], "synthetic")
         self.assertIsNone(syn_row["soak_fps"])
+        self.assertIsNone(syn_row["model_fps"])
+        self.assertIsNone(syn_row["postprocess_fps"])
+        self.assertIsNone(syn_row["combined_fps"])
         self.assertIsNone(syn_row["primary_accuracy_label"])
         self.assertIsNone(syn_row["primary_accuracy_value"])
         self.assertEqual(syn_row["accuracy_summary"], "—")
+
+        # Legacy report without stage FPS fields loads cleanly and exports blank in CSV
+        csv_legacy = export_rows_csv([syn_row])
+        parsed_legacy = list(csv.reader(io.StringIO(csv_legacy)))
+        hdr, vals = parsed_legacy
+        self.assertEqual(vals[hdr.index("model_fps")], "")
+        self.assertEqual(vals[hdr.index("postprocess_fps")], "")
+        self.assertEqual(vals[hdr.index("combined_fps")], "")
+
+        # New report with stage FPS fields populates row + Pareto chart cleanly
+        rep_with_stage_fps = _make_sample_report(
+            "coco_fps",
+            "hailo_stage_fps",
+            "2026-12-22T12:00:00+00:00",
+            accuracy={"mAP_50_95": 0.41},
+        )
+        rep_with_stage_fps["latency"]["model_fps"] = 80.13
+        rep_with_stage_fps["latency"]["postprocess_fps"] = 1923.08
+        rep_with_stage_fps["latency"]["combined_fps"] = 76.92
+        row_fps = extract_run_row(rep_with_stage_fps, "coco_fps")
+        self.assertAlmostEqual(row_fps["model_fps"], 80.13)
+        self.assertAlmostEqual(row_fps["postprocess_fps"], 1923.08)
+        self.assertAlmostEqual(row_fps["combined_fps"], 76.92)
+        pareto_model_fps = build_pareto_chart([row_fps], x_metric="model_fps")
+        self.assertEqual(len(pareto_model_fps["series"]), 1)
 
 
 class TestChartBuildersAndExporters(unittest.TestCase):

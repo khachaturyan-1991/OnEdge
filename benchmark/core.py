@@ -28,6 +28,7 @@ from benchmark.report import (
 )
 from loader import LoadCore, load_model
 from processing import get_processing
+from processing.processing_core import EmptyProcessing
 from telemetry import NoopTelemetryCollector, TelemetryCollector, TelemetrySample, create_telemetry_collector
 
 logger = logging.getLogger(__name__)
@@ -265,7 +266,16 @@ class BenchmarkCore(ABC):
                 if mode == "latency":
                     self._emit_event({"type": "stage", "stage": "latency", "status": "started"})
                     latency_metrics = self._run_latency(sample)
-                    self._emit_event({"type": "stage", "stage": "latency", "status": "done"})
+                    self._emit_event(
+                        {
+                            "type": "stage",
+                            "stage": "latency",
+                            "status": "done",
+                            "model_fps": latency_metrics.model_fps,
+                            "postprocess_fps": latency_metrics.postprocess_fps,
+                            "combined_fps": latency_metrics.combined_fps,
+                        }
+                    )
                 elif mode == "soak":
                     self._emit_event({"type": "stage", "stage": "soak", "status": "started"})
                     soak_metrics = self._run_soak(sample)
@@ -307,6 +317,9 @@ class BenchmarkCore(ABC):
                     "latency_p95_ms": latency_metrics.p95_ms if latency_metrics else None,
                     "latency_p99_ms": latency_metrics.p99_ms if latency_metrics else None,
                     "latency_fps": latency_metrics.fps if latency_metrics else None,
+                    "model_fps": latency_metrics.model_fps if latency_metrics else None,
+                    "postprocess_fps": latency_metrics.postprocess_fps if latency_metrics else None,
+                    "combined_fps": latency_metrics.combined_fps if latency_metrics else None,
                     "soak_fps": soak_metrics.fps if soak_metrics else None,
                     "peak_temp_c": soak_metrics.peak_temp_c if soak_metrics else None,
                     "avg_power_w": soak_metrics.avg_power_w if soak_metrics else None,
@@ -386,6 +399,34 @@ class BenchmarkCore(ABC):
         mean_ms = float(np.mean(arr))
         fps = 1000.0 / mean_ms if mean_ms > 0.0 else 0.0
 
+        mean_pre = float(np.mean(preprocesses))
+        mean_infer = float(np.mean(infers))
+        mean_post = float(np.mean(postprocesses))
+        infer_post_samples = [i + p for i, p in zip(infers, postprocesses)]
+        mean_infer_post = float(np.mean(infer_post_samples)) if infer_post_samples else 0.0
+
+        proc_name = str(self.config.processing.name or "").strip().lower()
+        proc_obj = getattr(self.model, "processing", None)
+        has_active_postproc = (
+            proc_name not in ("", "none", "empty")
+            and not isinstance(proc_obj, EmptyProcessing)
+        )
+
+        model_fps = 1000.0 / mean_infer if mean_infer > 0.0 else None
+        postprocess_fps = (
+            1000.0 / mean_post
+            if (has_active_postproc and mean_post > 0.0)
+            else None
+        )
+        combined_fps = 1000.0 / mean_infer_post if mean_infer_post > 0.0 else None
+
+        logger.info(
+            "Stage FPS — Model: %s | Postprocess: %s | Combined (Model+Post): %s",
+            f"{model_fps:.2f}" if model_fps is not None else "N/A",
+            f"{postprocess_fps:.2f}" if postprocess_fps is not None else "N/A",
+            f"{combined_fps:.2f}" if combined_fps is not None else "N/A",
+        )
+
         return LatencyMetrics(
             runs=runs,
             mean_ms=mean_ms,
@@ -395,10 +436,14 @@ class BenchmarkCore(ABC):
             p50_ms=float(np.percentile(arr, 50)),
             p95_ms=float(np.percentile(arr, 95)),
             p99_ms=float(np.percentile(arr, 99)),
-            mean_preprocess_ms=float(np.mean(preprocesses)),
-            mean_infer_ms=float(np.mean(infers)),
-            mean_postprocess_ms=float(np.mean(postprocesses)),
+            mean_preprocess_ms=mean_pre,
+            mean_infer_ms=mean_infer,
+            mean_postprocess_ms=mean_post,
             fps=fps,
+            model_fps=model_fps,
+            postprocess_fps=postprocess_fps,
+            combined_fps=combined_fps,
+            mean_infer_postprocess_ms=mean_infer_post,
         )
 
     @final
